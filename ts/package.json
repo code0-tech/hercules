@@ -36,10 +36,11 @@
   "type": "module",
   "dependencies": {
   },
+  "//": "TEMPORARY until tucana release with #381: devDependencies @code0-tech/tucana points at a local build; restore the pinned version (and peerDependencies) after release",
   "devDependencies": {
     "@emnapi/core": "^1.11.1",
     "@emnapi/runtime": "^1.11.1",
-    "@code0-tech/tucana": "0.0.86",
+    "@code0-tech/tucana": "file:../../tucana/build/ts",
     "@grpc/grpc-js": "^1.14.3",
     "@protobuf-ts/grpc-backend": "^2.11.1",
     "@protobuf-ts/grpc-transport": "^2.11.1",

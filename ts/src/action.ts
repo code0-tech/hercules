@@ -1,7 +1,7 @@
 import {EventEmitter} from "node:events";
 import {randomUUID} from "node:crypto";
 import type {GrpcOptions, GrpcTransport} from "@protobuf-ts/grpc-transport";
-import {ActionTransferRequest, type ActionNodeSubFlowValue, type ActionTransferResponse} from "@code0-tech/tucana/aquila";
+import {ActionFileServiceClient, ActionTransferRequest, type ActionNodeSubFlowValue, type ActionTransferResponse} from "@code0-tech/tucana/aquila";
 import {constructValue, toAllowedValue, type PlainValue} from "@code0-tech/tucana/helpers";
 import type {Value, Error as ProtoError} from "@code0-tech/tucana/shared";
 import {RuntimeError} from "./types";
@@ -19,6 +19,8 @@ import {runtimeEventMap} from "./map/runtime_event.map";
 import type {ConfigurationDefinition, SubFlowFunctionDefinition, Translation} from "./types";
 import {CodeZeroEvent, type CodeZeroEventMap} from "./events";
 import {createConnection} from "./internal/connection";
+import {buildLogonToken} from "./internal/jwt";
+import {FileClient} from "./files/file-client";
 import {buildModule} from "./internal/module-builder";
 import {ConfigManager} from "./manager/config-manager";
 import {FlowManager} from "./manager/FlowManager";
@@ -45,6 +47,7 @@ export function registeredActions(): readonly Action[] {
 export class Action extends EventEmitter<CodeZeroEventMap> {
     private _transport?: GrpcTransport;
     private _stream?: DuplexStreamingCall<ActionTransferRequest, ActionTransferResponse>;
+    private _authToken?: string;
     private readonly _actions = new Map(actions.map(a => [a.packetType, a.handle]));
     // Pending sub flow / flow execution requests awaiting a response, keyed by a
     // per-invocation identifier: sub flow executions use the correlation
@@ -55,6 +58,19 @@ export class Action extends EventEmitter<CodeZeroEventMap> {
         resolve: (value: PlainValue) => void;
         reject: (error: unknown) => void;
     }>();
+
+    /**
+     * Upload and download files through Aquila. Inside a function handler the project
+     * and execution are filled in automatically; see {@link FileClient}.
+     */
+    readonly files = new FileClient(() => {
+        if (!this._transport || this._authToken === undefined) throw new Error("Not connected. Call connect() first.");
+        return {
+            client: new ActionFileServiceClient(this._transport),
+            // A fresh token per call: the logon token is only valid for a few minutes.
+            authorization: buildLogonToken(this._authToken, this._identifier),
+        };
+    });
 
     readonly configs = new ConfigManager();
     readonly flows = new FlowManager();
@@ -311,6 +327,7 @@ export class Action extends EventEmitter<CodeZeroEventMap> {
             const {transport, stream} = await createConnection(this.buildModule(), authToken, url, grpcOptions);
             this._transport = transport;
             this._stream = stream;
+            this._authToken = authToken;
         } catch (err) {
             this.emit(CodeZeroEvent.error, err as Error);
             throw err;
