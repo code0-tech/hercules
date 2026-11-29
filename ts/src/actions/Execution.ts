@@ -7,6 +7,7 @@ import {ResolvedValue, resolveNodeValue} from "../internal/literal";
 import {buildSubFlowFunctionResult, isSubFlowFunctionDefinition} from "../internal/sub-flow-function";
 import {CodeZeroEvent} from "../events";
 import {executionScope} from "../internal/execution-context";
+import {withoutUndefined} from "../internal/plain-value";
 import type {Action} from "../action";
 
 export const packetType = "execution";
@@ -59,7 +60,7 @@ function toNodeValue(action: Action, value: RuntimeFunctionReturn): NodeValueExe
         });
     }
     return NodeValueExecutionResult.create({
-        value: {oneofKind: "rawValue", rawValue: constructValue(value ?? null)},
+        value: {oneofKind: "rawValue", rawValue: constructValue(withoutUndefined(value))},
     });
 }
 

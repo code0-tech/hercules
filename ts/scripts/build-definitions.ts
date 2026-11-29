@@ -51,6 +51,16 @@ function renderTranslationsInline(arr: Translation[]): string {
     return arr.map(t => `{code: "${t.code}", content: ${JSON.stringify(t.content)}}`).join(", ");
 }
 
+// ── Temporary local overrides ─────────────────────────────────────────────────
+
+// TEMPORARY: the released definitions (def-0.0.38) still describe FILE as the old
+// inline base64 value. Taurus (branch #363-file-storage-reference) changes FILE to a
+// storage reference. Until a definitions release carries it, override the type here so
+// the SDK's FILE schema matches. Remove once the released FILE data type has this shape.
+const TYPE_OVERRIDES: Record<string, string> = {
+    FILE: "{ id: NUMBER; fileName: TEXT; contentType: M; size: NUMBER; checksum: TEXT; expiresAt?: NUMBER }",
+};
+
 // ── Data type definitions ─────────────────────────────────────────────────────
 
 interface DataTypeDef {
@@ -298,7 +308,7 @@ async function main() {
         if (typeFolder !== "data_types" || !json.identifier || !json.type) return;
         dataTypeDefs.push({
             identifier: json.identifier as string,
-            type: json.type as string,
+            type: TYPE_OVERRIDES[json.identifier as string] ?? (json.type as string),
             genericKeys: (json.genericKeys as string[]) ?? [],
             relModule,
             className,
@@ -368,7 +378,11 @@ async function main() {
             `export const ${schemaName} = ${body};`,
             `export type ${def.className}${typeParams} = z.infer<typeof ${schemaName}>;`,
             ``,
-            `registerSchema(${schemaName}, ${JSON.stringify(def.identifier)});`,
+            // A generic type is referenced with its constraints as type arguments
+            // ("M extends TEXT" -> FILE<TEXT>); flow validation rejects a bare FILE.
+            `registerSchema(${schemaName}, ${JSON.stringify(def.identifier)}${def.genericKeys.length > 0
+                ? `, ${JSON.stringify(def.genericKeys.map(k => k.split(/\s+extends\s+/)[1]?.trim() ?? "unknown"))}`
+                : ""});`,
             ``,
         ];
 

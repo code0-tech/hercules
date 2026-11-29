@@ -1,14 +1,10 @@
 import {Readable} from "node:stream";
 import type {IActionFileServiceClient} from "@code0-tech/tucana/aquila";
-import {FileDownloadRequest, FileUploadRequest} from "@code0-tech/tucana/aquila";
+import {FileDownloadUrlRequest, FileUploadUrlRequest} from "@code0-tech/tucana/aquila";
 import type {FileMetadata, Struct} from "@code0-tech/tucana/shared";
 import {constructValue, type PlainValue} from "@code0-tech/tucana/helpers";
-import type {RpcOptions} from "@protobuf-ts/runtime-rpc";
 import {RuntimeError} from "../types";
 import {executionScope} from "../internal/execution-context";
-
-/** Size of the chunks an upload is split into. */
-export const FILE_CHUNK_SIZE = 64 * 1024;
 
 export type FileContent = Buffer | Uint8Array | string | Readable | AsyncIterable<Uint8Array | string>;
 
@@ -32,15 +28,16 @@ export interface FileDownloadOptions extends Partial<FileScope> {
 /** A committed file, as reported by Aquila. */
 export type FileInfo = FileMetadata;
 
-/** Flow value of a file: a reference to a stored object, never its content. */
+/** Flow value of a file, in the shape of Taurus' FILE type: a reference to a stored object, never its content. */
 export interface FileValue {
-    contentType: string;
+    id: number;
     fileName: string;
-    size: bigint;
+    contentType: string;
+    size: number;
     checksum: string;
-    valueType: "reference";
-    value: string;
-    [key: string]: PlainValue;
+    /** Expiry in epoch milliseconds, omitted when the file never expires. */
+    expiresAt?: number;
+    [key: string]: PlainValue | undefined;
 }
 
 /** What a {@link FileClient} needs for a call: the generated client and a fresh `authorization` value. */
@@ -50,52 +47,19 @@ export interface FileClientConnection {
 }
 
 /**
- * Re-slice arbitrary content into chunks of at most `chunkSize` bytes. Memory use is
- * bounded by the chunk size when `content` is a stream.
- */
-export async function* chunkContent(content: FileContent, chunkSize: number = FILE_CHUNK_SIZE): AsyncGenerator<Uint8Array> {
-    if (chunkSize <= 0) throw new RangeError("chunkSize must be positive");
-    const source: AsyncIterable<Uint8Array | string> | Iterable<Uint8Array | string> =
-        typeof content === "string" || content instanceof Uint8Array ? [content] : content;
-
-    let pending: Buffer[] = [];
-    let pendingLength = 0;
-    for await (const part of source) {
-        let buffer = typeof part === "string" ? Buffer.from(part) : Buffer.from(part.buffer, part.byteOffset, part.byteLength);
-        while (buffer.length > 0) {
-            // Fast path: nothing buffered and a full chunk available, so slice without copying.
-            if (pendingLength === 0 && buffer.length >= chunkSize) {
-                yield buffer.subarray(0, chunkSize);
-                buffer = buffer.subarray(chunkSize);
-                continue;
-            }
-            const take = Math.min(chunkSize - pendingLength, buffer.length);
-            pending.push(buffer.subarray(0, take));
-            pendingLength += take;
-            buffer = buffer.subarray(take);
-            if (pendingLength === chunkSize) {
-                yield Buffer.concat(pending, pendingLength);
-                pending = [];
-                pendingLength = 0;
-            }
-        }
-    }
-    if (pendingLength > 0) yield Buffer.concat(pending, pendingLength);
-}
-
-/**
  * Build the flow value for a committed file. Every field comes from the metadata
  * Aquila returned for the upload, never from what the caller declared.
  */
 export function buildFileValue(file: FileInfo): FileValue {
-    return {
-        contentType: file.contentType,
+    const value: FileValue = {
+        id: Number(file.id),
         fileName: file.fileName,
-        size: file.byteSize,
+        contentType: file.contentType,
+        size: Number(file.byteSize),
         checksum: file.checksum,
-        valueType: "reference",
-        value: file.token,
     };
+    if (file.expiresAt !== undefined) value.expiresAt = Number(file.expiresAt);
+    return value;
 }
 
 /** Same as {@link buildFileValue}, as a Tucana `Struct`. */
@@ -113,9 +77,35 @@ function failure(error: {code: string; message: string}): RuntimeError {
     return new RuntimeError(error.code, error.message);
 }
 
+/** Wire format of the committed file the upload URL answers with. */
+interface UploadResponseBody {
+    id: number | string;
+    file_name: string;
+    content_type: string;
+    byte_size: number | string;
+    checksum: string;
+    expires_at?: number | string | null;
+}
+
+async function httpError(action: string, response: Response): Promise<RuntimeError> {
+    const text = await response.text().catch(() => "");
+    return new RuntimeError("FILE_TRANSFER_FAILED", `${action} failed with HTTP ${response.status}${text ? `: ${text}` : ""}`);
+}
+
+/** Body and, when cheaply known, byte length for a `fetch` upload. */
+function toRequestBody(content: FileContent): {body: BodyInit; length?: number; stream: boolean} {
+    if (typeof content === "string") {
+        const buffer = Buffer.from(content);
+        return {body: buffer as unknown as BodyInit, length: buffer.length, stream: false};
+    }
+    if (content instanceof Uint8Array) return {body: content as unknown as BodyInit, length: content.byteLength, stream: false};
+    const readable = content instanceof Readable ? content : Readable.from(content);
+    return {body: Readable.toWeb(readable) as unknown as ReadableStream, stream: true};
+}
+
 /**
- * Uploads and downloads files through Aquila's `ActionFileService`. Bytes are
- * streamed through Aquila; actions never see storage URLs.
+ * Uploads and downloads files. Actions ask Aquila's `ActionFileService` for a signed
+ * URL and transfer the bytes themselves over HTTP; file content never passes through gRPC.
  *
  * Inside a function handler the project and execution are taken from the running
  * execution. Outside one (e.g. an event handler) pass `projectId` and
@@ -136,43 +126,41 @@ export class FileClient {
         return {projectId: BigInt(projectId), executionIdentifier};
     }
 
-    /** Upload a file and resolve with the committed metadata. Rejects with a {@link RuntimeError} if Aquila refuses it. */
+    /** Upload a file and resolve with the committed metadata. Rejects with a {@link RuntimeError} if Aquila or the upload refuses it. */
     async upload(options: FileUploadOptions): Promise<FileInfo> {
         const scope = this._resolveScope(options);
         const {client, authorization} = this._connect();
-        const abort = new AbortController();
-        const rpcOptions: RpcOptions = {meta: {authorization}, abort: abort.signal};
-        const call = client.upload(rpcOptions);
-        // Avoid an unhandled rejection if the call fails while we are still sending.
-        call.response.catch(() => undefined);
+        const {response} = await client.requestUpload(
+            FileUploadUrlRequest.create({
+                fileName: options.fileName,
+                contentType: options.contentType,
+                expiresAt: options.expiresAt === undefined ? undefined : toExpiresAt(options.expiresAt),
+                projectId: scope.projectId,
+                executionIdentifier: scope.executionIdentifier,
+            }),
+            {meta: {authorization}},
+        );
+        if (response.data.oneofKind === "failure") throw failure(response.data.failure);
+        if (response.data.oneofKind !== "upload") throw new Error("Received file upload response with no result");
 
-        try {
-            await call.requests.send(FileUploadRequest.create({
-                data: {
-                    oneofKind: "metadata",
-                    metadata: {
-                        fileName: options.fileName,
-                        contentType: options.contentType,
-                        expiresAt: options.expiresAt === undefined ? undefined : toExpiresAt(options.expiresAt),
-                        projectId: scope.projectId,
-                        executionIdentifier: scope.executionIdentifier,
-                    },
-                },
-            }));
-            for await (const chunk of chunkContent(options.content)) {
-                await call.requests.send(FileUploadRequest.create({data: {oneofKind: "chunk", chunk}}));
-            }
-            await call.requests.complete();
-        } catch (error) {
-            // Content source or transport failed: cancel the call so Aquila discards the partial upload.
-            abort.abort();
-            throw error;
-        }
+        const {body, length, stream} = toRequestBody(options.content);
+        const headers: Record<string, string> = {"content-type": options.contentType};
+        if (length !== undefined) headers["content-length"] = String(length);
+        // No authorization header: the signed URL is the capability.
+        const init: RequestInit & {duplex?: "half"} = {method: "PUT", body, headers};
+        if (stream) init.duplex = "half";
+        const result = await fetch(response.data.upload.url, init);
+        if (!result.ok) throw await httpError("File upload", result);
 
-        const {data} = await call.response;
-        if (data.oneofKind === "file") return data.file;
-        if (data.oneofKind === "failure") throw failure(data.failure);
-        throw new Error("Received file upload response with no result");
+        const json = await result.json() as UploadResponseBody;
+        return {
+            id: BigInt(json.id),
+            fileName: json.file_name,
+            contentType: json.content_type,
+            byteSize: BigInt(json.byte_size),
+            checksum: json.checksum,
+            expiresAt: json.expires_at === null || json.expires_at === undefined ? undefined : BigInt(json.expires_at),
+        };
     }
 
     /** Upload a file and resolve with the flow value referencing it, ready to return from a handler. */
@@ -181,58 +169,47 @@ export class FileClient {
     }
 
     /**
-     * Start a download and resolve once its metadata arrived. `content` yields the
-     * bytes chunk by chunk, so large files never have to fit in memory.
-     * `token` is the `value` of a file flow value.
+     * Get a short-lived signed URL serving the file content via HTTP GET, without fetching it.
+     * The URL needs no authorization, so it can be handed to a service that wants a URL instead
+     * of the bytes (e.g. an image URL). It is rejected after `expiresAt` (epoch milliseconds).
      */
-    async downloadStream(
-        token: string,
+    async downloadUrl(
+        id: bigint | number,
         options: FileDownloadOptions = {},
-    ): Promise<{metadata: FileInfo; content: AsyncIterable<Buffer>}> {
+    ): Promise<{url: string; expiresAt: number; metadata: FileInfo}> {
         const scope = this._resolveScope(options);
         const {client, authorization} = this._connect();
-        const abort = new AbortController();
-        const call = client.download(
-            FileDownloadRequest.create({token, projectId: scope.projectId, executionIdentifier: scope.executionIdentifier}),
-            {meta: {authorization}, abort: abort.signal},
+        const {response} = await client.requestDownload(
+            FileDownloadUrlRequest.create({id: BigInt(id), projectId: scope.projectId, executionIdentifier: scope.executionIdentifier}),
+            {meta: {authorization}},
         );
-        const iterator = call.responses[Symbol.asyncIterator]();
+        if (response.data.oneofKind === "failure") throw failure(response.data.failure);
+        if (response.data.oneofKind !== "download") throw new Error("Received file download response with no result");
+        const {download} = response.data;
+        if (!download.file) throw new Error("File download response has no metadata");
+        return {url: download.url, expiresAt: Number(download.urlExpiresAt), metadata: download.file};
+    }
 
-        const next = async () => {
-            const {done, value} = await iterator.next();
-            if (done) return undefined;
-            if (value.data.oneofKind === "failure") throw failure(value.data.failure);
-            return value.data;
-        };
-
-        const first = await next();
-        if (first?.oneofKind !== "metadata") {
-            abort.abort();
-            throw new Error("File download did not start with metadata");
-        }
-
-        async function* content(): AsyncGenerator<Buffer> {
-            let finished = false;
-            try {
-                for (let item = await next(); item; item = await next()) {
-                    if (item.oneofKind !== "chunk") throw new Error("Unexpected message in file download");
-                    yield Buffer.from(item.chunk.buffer, item.chunk.byteOffset, item.chunk.byteLength);
-                }
-                finished = true;
-            } finally {
-                // Stopped early (break/throw): release the underlying call.
-                if (!finished) abort.abort();
-            }
-        }
-
-        return {metadata: first.metadata, content: content()};
+    /**
+     * Start a download and resolve once the response headers arrived. `content` is a
+     * stream, so large files never have to fit in memory. `id` is the `id` of a file flow value.
+     */
+    async downloadStream(
+        id: bigint | number,
+        options: FileDownloadOptions = {},
+    ): Promise<{metadata: FileInfo; content: Readable}> {
+        const download = await this.downloadUrl(id, options);
+        const result = await fetch(download.url);
+        if (!result.ok) throw await httpError("File download", result);
+        if (!result.body) throw new Error("File download response has no body");
+        return {metadata: download.metadata, content: Readable.fromWeb(result.body as never)};
     }
 
     /** Download a whole file into memory. Use {@link FileClient.downloadStream} for large files. */
-    async download(token: string, options: FileDownloadOptions = {}): Promise<{metadata: FileInfo; content: Buffer}> {
-        const {metadata, content} = await this.downloadStream(token, options);
+    async download(id: bigint | number, options: FileDownloadOptions = {}): Promise<{metadata: FileInfo; content: Buffer}> {
+        const {metadata, content} = await this.downloadStream(id, options);
         const chunks: Buffer[] = [];
-        for await (const chunk of content) chunks.push(chunk);
+        for await (const chunk of content) chunks.push(Buffer.from(chunk));
         return {metadata, content: Buffer.concat(chunks)};
     }
 }

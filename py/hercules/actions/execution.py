@@ -11,6 +11,7 @@ from hercules._tucana.helpers import construct_value
 from tucana.generated.aquila import action_pb2
 from tucana.generated.shared import errors_pb2, execution_result_pb2
 from hercules.events import CodeZeroEvent
+from hercules.internal.execution_context import ExecutionScope, execution_scope
 from hercules.internal.literal import resolve_node_value
 from hercules.internal.sub_flow_function import (
     as_sub_flow_function_definition,
@@ -145,6 +146,10 @@ def handle(action, execution) -> None:
 
 
 async def _run(action, execution, handler, all_params, started_at) -> None:
+    # Each execution runs in its own task (own context), so this never leaks.
+    execution_scope.set(
+        ExecutionScope(execution.project_id, execution.execution_identifier)
+    )
     try:
         value = handler(*all_params)
         if inspect.isawaitable(value):

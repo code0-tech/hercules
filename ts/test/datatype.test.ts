@@ -4,6 +4,8 @@ import { z, type ZodTypeAny } from "zod";
 import { Identifier } from "../src/decorators/meta.dec";
 import { Schema } from "../src/decorators/datatype.dec";
 import { dataTypeMap } from "../src/map/datatype.map";
+import { registerSchema } from "../src/internal/zod-schema";
+import { fileSchema } from "../src/definitions/taurus-file/data_types/file";
 
 describe("dataTypeMap type generation", () => {
     it("inlines plain schemas", () => {
@@ -12,6 +14,25 @@ describe("dataTypeMap type generation", () => {
         class PlainType {}
 
         expect(dataTypeMap(PlainType).type).toBe("{ name: string; }");
+    });
+
+    it("references a generic data type with its type arguments", () => {
+        const genericSchema = z.object({ id: z.number() });
+        registerSchema(genericSchema, "GENERIC_REF", ["TEXT"]);
+
+        @Identifier("UsesGeneric")
+        @Schema(z.object({ one: genericSchema, many: z.array(genericSchema) }))
+        class UsesGeneric {}
+
+        expect(dataTypeMap(UsesGeneric).type).toBe("{ one: GENERIC_REF<TEXT>; many: GENERIC_REF<TEXT>[]; }");
+    });
+
+    it("references the generated FILE type as FILE<TEXT>", () => {
+        @Identifier("UsesFile")
+        @Schema(z.object({ file: fileSchema }))
+        class UsesFile {}
+
+        expect(dataTypeMap(UsesFile).type).toBe("{ file: FILE<TEXT>; }");
     });
 
     it("resolves mutually recursive schemas by identifier regardless of registration order", () => {

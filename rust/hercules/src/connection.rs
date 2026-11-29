@@ -19,6 +19,8 @@ use crate::types::ScalingOption;
 pub struct Connection {
     pub request_tx: mpsc::Sender<ActionTransferRequest>,
     pub responses: Streaming<ActionTransferResponse>,
+    /// The channel the stream runs on, reused for the file service.
+    pub channel: tonic::transport::Channel,
 }
 
 /// Plain gRPC, no TLS — Aquila is expected to sit behind a trusted network
@@ -47,7 +49,7 @@ pub async fn connect(
     let channel = Endpoint::from_shared(endpoint_uri(aquila_url))?
         .connect()
         .await?;
-    let mut client = ActionTransferServiceClient::new(channel);
+    let mut client = ActionTransferServiceClient::new(channel.clone());
 
     let (request_tx, request_rx) = mpsc::channel::<ActionTransferRequest>(request_queue_capacity);
     request_tx
@@ -73,5 +75,6 @@ pub async fn connect(
     Ok(Connection {
         request_tx,
         responses,
+        channel,
     })
 }

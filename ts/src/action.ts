@@ -30,6 +30,7 @@ import {SubFlowFunctionManager} from "./manager/SubFlowFunctionManager";
 import {DataTypeManager} from "./manager/DataTypeManager";
 import {EventManager} from "./manager/EventManager";
 import {RuntimeEventManager} from "./manager/RuntimeEventManager";
+import {withoutUndefined} from "./internal/plain-value";
 import {actions} from "./actions";
 
 // Global registry keyed via Symbol.for so the CLI finds actions even when the
@@ -273,7 +274,7 @@ export class Action extends EventEmitter<CodeZeroEventMap> {
                 flowExecution: {
                     executionIdentifier,
                     flowId: String(flowId),
-                    payload: constructValue(payload ?? null),
+                    payload: constructValue(withoutUndefined(payload)),
                 },
             },
         });
