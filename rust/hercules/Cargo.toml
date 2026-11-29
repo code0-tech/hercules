@@ -21,6 +21,12 @@ log.workspace = true
 inventory.workspace = true
 uuid.workspace = true
 jsonwebtoken.workspace = true
+bytes.workspace = true
+tokio-util.workspace = true
+reqwest.workspace = true
+futures-util.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
+axum = "0.8"
+futures-util = { workspace = true, features = ["alloc"] }

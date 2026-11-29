@@ -273,17 +273,19 @@ impl Action {
             .or(self.aquila_url)
             .ok_or(crate::error::HerculesError::MissingAquilaUrl)?;
 
+        let auth_token = auth_token.into();
         let connection = connection::connect(
             module,
             self.scaling_option,
-            &auth_token.into(),
+            &auth_token,
             &url,
             self.request_queue_capacity,
         )
         .await?;
 
+        let identifier = self.identifier;
         let inner = Arc::new(ConnectedInner {
-            identifier: self.identifier,
+            identifier: identifier.clone(),
             version: self.version,
             runtime_functions: self.runtime_functions,
             configs: Default::default(),
@@ -296,6 +298,11 @@ impl Action {
             events_tx: self.events_tx,
             sub_flow_functions: Default::default(),
             sub_flow_function_ttl: crate::SUB_FLOW_FUNCTION_TTL,
+            files: Some(crate::files::FileTransport {
+                channel: connection.channel,
+                auth_token,
+                identifier,
+            }),
         });
 
         let _ = inner.events_tx.send(HerculesEvent::Connected);

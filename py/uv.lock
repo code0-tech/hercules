@@ -118,7 +118,7 @@ requires-dist = [
     { name = "grpcio", specifier = ">=1.64" },
     { name = "protobuf", specifier = ">=5.0" },
     { name = "pydantic", specifier = ">=2" },
-    { name = "tucana", specifier = ">=0.0.86" },
+    { name = "tucana", specifier = ">=1.1.0" },
 ]
 provides-extras = ["codegen"]
 
@@ -768,15 +768,15 @@ wheels = [
 
 [[package]]
 name = "tucana"
-version = "0.0.86"
+version = "1.1.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "grpcio" },
     { name = "protobuf" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/f6/79/07356f348f36a5eaebd771367bf6652268a9bcfae551ba48d50891efd419/tucana-0.0.86.tar.gz", hash = "sha256:f43c7d6386fd7bf8b0d3549a3d4db3c7f03b7b5e0176fe5e45d2d8788c14a5cb", size = 23157, upload-time = "2026-11-07T20:51:16.063Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b2/8f/b1d79fa8fa1a845936fd74cd86d0dab0f34ea85caf49f1b50d8a23053f13/tucana-1.1.0.tar.gz", hash = "sha256:82647985a90450fcdffe66e6966d690fa70e299a2d4ccac4fdae6804fe3099a7", size = 25603, upload-time = "2026-11-21T18:31:19.438Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e5/60/033519b5fe27b6a9e328bfbedf2d3b94ec15af5aebde183b29e590273af8/tucana-0.0.86-py3-none-any.whl", hash = "sha256:f934bba80d0ea0a40198249ec2e30a7f0d892b677c9a165bfb346cdfeb42d14b", size = 72940, upload-time = "2026-11-07T20:51:16.916Z" },
+    { url = "https://files.pythonhosted.org/packages/20/4a/1eaebd07b71c01b6f5545db9219f10b41274fb67b4ea8b89a74ba820fd93/tucana-1.1.0-py3-none-any.whl", hash = "sha256:113c7c21f977a7116f98f6ce5c237730316aed23589091d4f4c34bac1e067c86", size = 82717, upload-time = "2026-11-21T18:31:18.374Z" },
 ]
 
 [[package]]

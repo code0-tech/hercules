@@ -9,6 +9,7 @@ use tucana::aquila::ActionNodeSubFlowValue;
 use tucana::shared::Struct;
 
 use crate::connected::Connected;
+use crate::files::{FileClient, FileScope};
 
 /// A JSON-like value flowing across the wire (event payloads, function
 /// parameters/results, configuration values). This is exactly the shape the
@@ -56,6 +57,16 @@ pub struct FunctionContext {
     /// [`Connected::execute_sub_flow`] to run that sub flow, plus the
     /// metadata the caller declared for it.
     pub sub_flow_parameters: HashMap<String, SubFlowParameter>,
+}
+
+impl FunctionContext {
+    /// A [`FileClient`] acting on behalf of this execution's project and execution.
+    pub fn files(&self) -> FileClient {
+        self.connected.files().with_scope(FileScope {
+            project_id: self.project_id,
+            execution_identifier: self.execution_id.clone(),
+        })
+    }
 }
 
 /// A sub flow handed to a runtime function as a parameter (e.g. a CONSUMER).

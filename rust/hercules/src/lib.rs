@@ -36,6 +36,7 @@ mod error;
 mod event;
 mod events;
 mod export;
+mod files;
 mod function;
 mod literal;
 mod meta;
@@ -53,6 +54,10 @@ pub use data_type::{DataType, DataTypeDef, DataTypeRule};
 pub use error::{HerculesError, Result};
 pub use event::{Event, RuntimeEvent};
 pub use events::HerculesEvent;
+pub use files::{
+    DownloadUrl, FILE_TRANSFER_FAILED, FileClient, FileScope, UploadOptions, build_file_struct,
+    build_file_value,
+};
 pub use function::{Function, RuntimeFunction, RuntimeFunctionHandler, RuntimeFunctionReturn};
 pub use meta::DataTypeMeta;
 pub use meta::{

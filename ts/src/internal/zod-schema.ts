@@ -9,29 +9,50 @@ type JsonSchema = {
     maximum?: number;
 };
 
-const schemaRegistry = new Map<ZodTypeAny, string>();
+interface RegisteredSchema {
+    identifier: string;
+    /** Type arguments written wherever the data type is referenced, e.g. `["TEXT"]` for `FILE<TEXT>`. */
+    typeArguments: string[];
+}
 
-export function registerSchema(schema: ZodTypeAny, identifier: string): void {
-    schemaRegistry.set(schema, identifier);
+const schemaRegistry = new Map<ZodTypeAny, RegisteredSchema>();
+
+/**
+ * Register a schema as a named data type, so other type strings reference it by identifier.
+ * A generic data type must pass its type arguments (e.g. `FILE` with `["TEXT"]`): flow
+ * validation rejects a generic type referenced without them.
+ */
+export function registerSchema(schema: ZodTypeAny, identifier: string, typeArguments: string[] = []): void {
+    schemaRegistry.set(schema, {identifier, typeArguments});
 }
 
 export function getRegisteredIdentifier(schema: ZodTypeAny): string | undefined {
-    return schemaRegistry.get(schema);
+    return schemaRegistry.get(schema)?.identifier;
+}
+
+function referenceNode(typescript: typeof import("typescript"), registered: RegisteredSchema) {
+    const {factory} = typescript;
+    const typeArguments = registered.typeArguments.map(argument =>
+        factory.createTypeReferenceNode(factory.createIdentifier(argument))
+    );
+    return factory.createTypeReferenceNode(
+        factory.createIdentifier(registered.identifier),
+        typeArguments.length > 0 ? typeArguments : undefined
+    );
 }
 
 function buildOverrides(skip: ZodTypeAny): TypeOverrideMap {
     const overrides: TypeOverrideMap = new Map();
-    for (const [schema, identifier] of schemaRegistry) {
+    for (const [schema, registered] of schemaRegistry) {
         if (schema === skip) continue;
-        overrides.set(schema as never, (typescript) =>
-            typescript.factory.createTypeReferenceNode(typescript.factory.createIdentifier(identifier))
-        );
+        overrides.set(schema as never, (typescript) => referenceNode(typescript, registered));
     }
     return overrides;
 }
 
 export function zodToTypeString(schema: ZodTypeAny): string {
-    const selfIdentifier = schemaRegistry.get(schema);
+    const self = schemaRegistry.get(schema);
+    const selfIdentifier = self?.identifier;
     const auxiliaryTypeStore = createAuxiliaryTypeStore();
     let rootVisited = false;
     const {node} = zodToTs(schema, {
@@ -43,7 +64,7 @@ export function zodToTypeString(schema: ZodTypeAny): string {
                 rootVisited = true;
                 return undefined;
             }
-            return typescript.factory.createTypeReferenceNode(typescript.factory.createIdentifier(selfIdentifier));
+            return referenceNode(typescript, self!);
         },
     });
     const type = printNode(node, {removeComments: true, omitTrailingSemicolon: true}).replace(/\s+/g, " ").trim();

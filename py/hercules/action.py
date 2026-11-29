@@ -9,11 +9,13 @@ from dataclasses import replace
 from typing import Callable, Dict, List, Optional
 
 from hercules._metadata import get_metadata
-from tucana.generated.aquila import action_pb2
+from tucana.generated.aquila import action_pb2, file_pb2_grpc
 from hercules._tucana.helpers import PlainValue, construct_value, to_allowed_value
 from hercules.actions import actions as _packet_handlers
 from hercules.events import CodeZeroEvent
+from hercules.files.file_client import FileClient, FileClientConnection
 from hercules.internal.connection import create_connection
+from hercules.internal.jwt import build_logon_token
 from hercules.internal.module_builder import ModuleBuildData, build_module
 from hercules.manager.config import ConfigManager
 from hercules.manager.datatype import DataTypeManager
@@ -108,6 +110,7 @@ class Action(EventEmitter):
 
         self._channel = None
         self._stream = None
+        self._auth_token: Optional[str] = None
         self._actions = {a.packet_type: a.handle for a in _packet_handlers}
         # Pending sub flow / flow execution requests awaiting a response, keyed by
         # a per-invocation identifier: sub flow executions use the correlation
@@ -115,6 +118,10 @@ class Action(EventEmitter):
         # flow executions use their execution identifier. Both are unique per call,
         # so each key maps to a single pending request.
         self._pending_executions: Dict[str, asyncio.Future] = {}
+
+        # Upload and download files through Aquila. Inside a function handler the
+        # project and execution are filled in automatically; see FileClient.
+        self.files = FileClient(self._file_connection)
 
         self.configs = ConfigManager()
         self.flows = FlowManager()
@@ -139,6 +146,15 @@ class Action(EventEmitter):
     @property
     def stream(self):
         return self._stream
+
+    def _file_connection(self) -> FileClientConnection:
+        if self._channel is None or self._auth_token is None:
+            raise Exception("Not connected. Call connect() first.")
+        return FileClientConnection(
+            stub=file_pb2_grpc.ActionFileServiceStub(self._channel),
+            # A fresh token per call: the logon token is only valid for a few minutes.
+            authorization=build_logon_token(self._auth_token, self._identifier),
+        )
 
     # --- registration ---------------------------------------------------------
     def register_function(self, klass: type) -> None:
@@ -340,6 +356,7 @@ class Action(EventEmitter):
                 self.build_module(), auth_token, url, grpc_options
             )
             self._channel = channel
+            self._auth_token = auth_token
             self._stream = stream
         except Exception as err:  # noqa: BLE001
             self.emit(CodeZeroEvent.error, err)

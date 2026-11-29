@@ -22,6 +22,7 @@ use tucana::shared::{
 use crate::arguments::Arguments;
 use crate::error::{HerculesError, Result};
 use crate::events::{HerculesEvent, event_stream};
+use crate::files::FileClient;
 use crate::function::{RuntimeFunctionHandler, RuntimeFunctionReturn};
 use crate::literal::{ResolvedValue, resolve_literal};
 use crate::meta::{ParameterMeta, RuntimeFunctionMeta};
@@ -93,6 +94,8 @@ pub(crate) struct ConnectedInner {
     /// How long a registered sub flow function stays invocable. Configurable
     /// only so tests can shorten it; production uses [`SUB_FLOW_FUNCTION_TTL`].
     pub(crate) sub_flow_function_ttl: Duration,
+    /// Aquila channel and credentials for the file service; `None` in tests without a connection.
+    pub(crate) files: Option<crate::files::FileTransport>,
 }
 
 impl ConnectedInner {
@@ -247,6 +250,14 @@ impl std::fmt::Debug for Connected {
 }
 
 impl Connected {
+    /// Uploads and downloads files through Aquila. Outside a function handler
+    /// the returned client has no execution context: call
+    /// [`FileClient::with_scope`] with the project and execution to act on.
+    /// Inside a handler prefer [`crate::FunctionContext::files`].
+    pub fn files(&self) -> FileClient {
+        FileClient::new(self.inner.files.clone(), None)
+    }
+
     pub(crate) fn new(inner: Arc<ConnectedInner>) -> Self {
         Self { inner }
     }
@@ -1086,6 +1097,7 @@ mod tests {
             queue_saturation_count: Default::default(),
             events_tx,
             sub_flow_functions: Default::default(),
+            files: None,
             sub_flow_function_ttl: crate::sub_flow_function::SUB_FLOW_FUNCTION_TTL,
         });
         (inner, request_rx)
@@ -1690,6 +1702,7 @@ mod sub_flow_function_tests {
             queue_saturation_count: Default::default(),
             events_tx,
             sub_flow_functions: Default::default(),
+            files: None,
             sub_flow_function_ttl: SUB_FLOW_FUNCTION_TTL,
         });
         (inner, request_rx)

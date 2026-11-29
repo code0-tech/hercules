@@ -6,6 +6,8 @@ import type {RuntimeFunctionReturn} from "../models/runtime_function.model";
 import {ResolvedValue, resolveNodeValue} from "../internal/literal";
 import {buildSubFlowFunctionResult, isSubFlowFunctionDefinition} from "../internal/sub-flow-function";
 import {CodeZeroEvent} from "../events";
+import {executionScope} from "../internal/execution-context";
+import {withoutUndefined} from "../internal/plain-value";
 import type {Action} from "../action";
 
 export const packetType = "execution";
@@ -58,7 +60,7 @@ function toNodeValue(action: Action, value: RuntimeFunctionReturn): NodeValueExe
         });
     }
     return NodeValueExecutionResult.create({
-        value: {oneofKind: "rawValue", rawValue: constructValue(value ?? null)},
+        value: {oneofKind: "rawValue", rawValue: constructValue(withoutUndefined(value))},
     });
 }
 
@@ -134,7 +136,12 @@ export function handle(action: Action, execution: ActionExecutionRequest): void 
     const allParams: (PlainValue | undefined)[] =
         funcHandler.length === params.length + 1 ? [context as PlainValue, ...params] : params;
 
-    Promise.resolve(funcHandler(...allParams)).then((value: RuntimeFunctionReturn) => {
+    // Run the handler inside the execution scope so `action.files` knows which
+    // project and execution it acts for. The scope follows the handler's async calls.
+    const scope = {projectId: BigInt(execution.projectId), executionIdentifier: execution.executionIdentifier};
+    new Promise<RuntimeFunctionReturn>((resolve) => {
+        resolve(executionScope.run(scope, () => funcHandler(...allParams)));
+    }).then((value: RuntimeFunctionReturn) => {
         const finishedAt = nowMicros();
         action.stream!.requests.send(ActionTransferRequest.create({
             data: {
