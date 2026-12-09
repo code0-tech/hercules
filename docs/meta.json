@@ -1,5 +1,6 @@
 {
-  "title": "Hercules",
+  "title": "Action SDK",
+  "description": "Hercules",
   "root": true,
   "pages": [
     "---Getting Started---",
