@@ -1,14 +1,16 @@
 {
-  "title": "Hercules",
+  "title": "Action SDK",
+  "description": "Hercules",
   "root": true,
   "pages": [
-    "[IconBrandGithub][Github](https://github.com/code0-tech/hercules)",
-    "[IconWorldWww][Website](https://codezero.build/)",
     "---Getting Started---",
     "...getting-started",
     "---Tutorials---",
     "...tutorials",
     "---Core---",
-    "...core"
+    "...core",
+    "---Links---",
+    "[IconBrandGithub][Github](https://github.com/code0-tech/hercules)",
+    "[IconWorldWww][Website](https://codezero.build/)"
   ]
 }
