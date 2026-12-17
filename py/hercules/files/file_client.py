@@ -10,8 +10,9 @@ import asyncio
 import http.client
 import json
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+from enum import Enum
 from typing import (
     Any,
     AsyncIterable,
@@ -20,6 +21,8 @@ from typing import (
     Dict,
     Iterable,
     Iterator,
+    List,
+    Literal,
     Optional,
     Tuple,
     Union,
@@ -34,6 +37,42 @@ from tucana.generated.shared import struct_pb2
 
 #: A committed file, as reported by Aquila.
 FileInfo = shared_file_pb2.FileMetadata
+
+#: A folder of a project's file tree (``id``, ``name``, absolute ``path``).
+FolderInfo = shared_file_pb2.FolderMetadata
+
+#: A file by database id (``int``) or by absolute path within the project (``str``).
+FileTarget = Union[int, str]
+
+
+class ConflictStrategy(str, Enum):
+    """What happens when a file is written where an entry of the same name exists."""
+
+    RENAME = "rename"  # keep both, the new file becomes "report (1).pdf"
+    REPLACE = "replace"  # delete the existing file when the write commits
+    FAIL = "fail"  # reject
+
+
+#: A :class:`ConflictStrategy` or its string value (``"rename"``, ``"replace"``, ``"fail"``).
+OnConflict = Union[ConflictStrategy, Literal["rename", "replace", "fail"]]
+
+_STRATEGIES = {
+    ConflictStrategy.RENAME: shared_file_pb2.FileConflict.RENAME,
+    ConflictStrategy.REPLACE: shared_file_pb2.FileConflict.REPLACE,
+    ConflictStrategy.FAIL: shared_file_pb2.FileConflict.FAIL,
+}
+
+
+def _strategy(on_conflict: Optional[OnConflict]) -> int:
+    """Wire value of ``on_conflict``; ``UNKNOWN`` (the request's documented default) when unset."""
+    if on_conflict is None:
+        return shared_file_pb2.FileConflict.UNKNOWN
+    try:
+        return _STRATEGIES[ConflictStrategy(on_conflict)]
+    except ValueError:
+        raise ValueError(
+            f"Invalid on_conflict {on_conflict!r}: expected 'rename', 'replace' or 'fail'"
+        ) from None
 
 #: Flow value of a file, in the shape of Taurus' FILE type: a reference to a stored
 #: object, never its content. ``expiresAt`` (epoch ms) is omitted when it never expires.
@@ -59,6 +98,32 @@ class FileClientConnection:
 class FileDownload:
     metadata: FileInfo
     content: bytes
+
+
+@dataclass
+class FileStat:
+    """What :meth:`FileClient.stat` found: a file or a folder."""
+
+    kind: Literal["file", "folder"]
+    file: Optional[FileInfo] = None
+    folder: Optional[FolderInfo] = None
+
+
+@dataclass
+class FileListing:
+    """One page of :meth:`FileClient.list`."""
+
+    files: List[FileInfo] = field(default_factory=list)
+    #: Only filled on the first page.
+    folders: List[FolderInfo] = field(default_factory=list)
+    #: Pass as ``cursor`` to fetch the next page; ``None`` on the last one.
+    next_cursor: Optional[str] = None
+
+
+@dataclass
+class FolderDeleteResult:
+    deleted_files: int
+    deleted_folders: int
 
 
 @dataclass
@@ -103,7 +168,26 @@ def _to_expires_at(expires_at: Union[datetime, int]) -> int:
 
 
 def _failure(error) -> RuntimeError:
-    return RuntimeError(error.code, error.message)
+    # ``category`` carries the Sagittarius code (e.g. "storage_name_taken") of a rejected call.
+    return RuntimeError(error.code, error.message, error.category or None)
+
+
+def _target(request: Any, target: FileTarget) -> None:
+    """Set the id-or-path oneof of ``request`` (``file_id`` / ``path``)."""
+    if isinstance(target, bool):
+        raise TypeError("target must be a file id (int) or a path (str)")
+    if isinstance(target, int):
+        request.file_id = target
+    elif isinstance(target, str):
+        request.path = target
+    else:
+        raise TypeError("target must be a file id (int) or a path (str)")
+
+
+def _split_path(path: str) -> Tuple[str, str]:
+    """``"/a/b/c.txt"`` -> ``("/a/b", "c.txt")``; a trailing ``/`` gives an empty name."""
+    head, _, name = path.rpartition("/")
+    return head, name
 
 
 def _http_error(action: str, status: int, body: bytes) -> RuntimeError:
@@ -190,7 +274,10 @@ def _get(url: str) -> Tuple[http.client.HTTPConnection, http.client.HTTPResponse
         raise
 
 
-def _optional_int(value: Any) -> Optional[int]:
+def _upload_expiry(value: Any) -> Optional[int]:
+    """Rails uses ISO 8601, older transfer endpoints sent epoch milliseconds."""
+    if isinstance(value, str) and not value.isdigit():
+        return _to_expires_at(datetime.fromisoformat(value.replace("Z", "+00:00")))
     return None if value is None else int(value)
 
 
@@ -230,10 +317,17 @@ class FileClient:
         content: FileContent,
         *,
         expires_at: Optional[Union[datetime, int]] = None,
+        folder_path: Optional[str] = None,
+        on_conflict: Optional[OnConflict] = None,
         project_id: Optional[int] = None,
         execution_identifier: Optional[str] = None,
     ) -> FileInfo:
         """Upload a file and return the committed metadata.
+
+        ``file_name`` may itself be a relative path (``"scans/report.pdf"``); ``folder_path``
+        is the base folder (created when missing, project root by default). ``on_conflict``
+        (``"rename"`` (default), ``"replace"`` or ``"fail"``) decides what happens when the
+        name is taken.
 
         ``content`` may be bytes, ``str``, a binary file-like object or a (sync or
         async) iterable of chunks; everything except bytes/``str`` is streamed with
@@ -249,6 +343,8 @@ class FileClient:
             content_type=content_type,
             project_id=pid,
             execution_identifier=eid,
+            folder_path=folder_path or "",
+            on_conflict=_strategy(on_conflict),
         )
         if expires_at is not None:
             request.expires_at = _to_expires_at(expires_at)
@@ -280,8 +376,9 @@ class FileClient:
                 content_type=data["content_type"],
                 byte_size=int(data["byte_size"]),
                 checksum=data["checksum"],
+                path=data.get("path") or "",
             )
-            expires = _optional_int(data.get("expires_at"))
+            expires = _upload_expiry(data.get("expires_at"))
         except (KeyError, TypeError, ValueError) as err:
             raise RuntimeError(
                 "FILE_TRANSFER_FAILED", f"File upload returned invalid metadata: {err!r}"
@@ -374,3 +471,268 @@ class FileClient:
         )
         parts = [chunk async for chunk in chunks]
         return FileDownload(metadata=metadata, content=b"".join(parts))
+
+    # -- folders and the file tree ------------------------------------------------------
+
+    async def _rpc(self, method: str, request: Any, expected: str) -> Any:
+        """Call ``method`` and return the ``expected`` member of the response's ``data`` oneof."""
+        connection = self._connect()
+        response = await getattr(connection.stub, method)(
+            request, metadata=(("authorization", connection.authorization),)
+        )
+        which = response.WhichOneof("data")
+        if which == "failure":
+            raise _failure(response.failure)
+        if which != expected:
+            raise Exception(f"Received {method} response with no result")
+        return getattr(response, which)
+
+    async def stat(
+        self,
+        target: FileTarget,
+        *,
+        project_id: Optional[int] = None,
+        execution_identifier: Optional[str] = None,
+    ) -> Optional[FileStat]:
+        """Look up a file (by id or path) or a folder (by path).
+
+        Returns ``None`` when nothing exists at the target.
+        """
+        pid, eid = self._resolve_scope(project_id, execution_identifier)
+        request = file_pb2.FileStatRequest(project_id=pid, execution_identifier=eid)
+        _target(request, target)
+        result = await self._rpc("Stat", request, "stat")
+        entry = result.WhichOneof("entry")
+        if entry == "file":
+            return FileStat(kind="file", file=result.file)
+        if entry == "folder":
+            return FileStat(kind="folder", folder=result.folder)
+        return None
+
+    async def get_file(
+        self,
+        target: FileTarget,
+        *,
+        project_id: Optional[int] = None,
+        execution_identifier: Optional[str] = None,
+    ) -> Optional[FileInfo]:
+        """Metadata of a file by id or path; ``None`` when it does not exist or is a folder."""
+        found = await self.stat(
+            target, project_id=project_id, execution_identifier=execution_identifier
+        )
+        return found.file if found is not None and found.kind == "file" else None
+
+    async def list(
+        self,
+        path: str = "/",
+        *,
+        recursive: bool = False,
+        pattern: Optional[str] = None,
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
+        project_id: Optional[int] = None,
+        execution_identifier: Optional[str] = None,
+    ) -> FileListing:
+        """List one page of a folder.
+
+        ``pattern`` is a glob on file names (``*``, ``?``, ``[abc]``); ``limit`` defaults to 100
+        (max 1000). Pass ``next_cursor`` of the result as ``cursor`` for the next page. Listing a
+        missing folder raises (category ``storage_folder_not_found``).
+        """
+        pid, eid = self._resolve_scope(project_id, execution_identifier)
+        request = file_pb2.FolderListRequest(
+            project_id=pid,
+            execution_identifier=eid,
+            path=path,
+            recursive=recursive,
+            pattern=pattern or "",
+            limit=limit or 0,
+        )
+        if cursor is not None:
+            request.cursor = cursor
+        listing = await self._rpc("ListFolder", request, "listing")
+        return FileListing(
+            files=list(listing.files),
+            folders=list(listing.folders),
+            next_cursor=listing.next_cursor if listing.HasField("next_cursor") else None,
+        )
+
+    async def list_all(
+        self,
+        path: str = "/",
+        *,
+        recursive: bool = False,
+        pattern: Optional[str] = None,
+        project_id: Optional[int] = None,
+        execution_identifier: Optional[str] = None,
+    ) -> AsyncIterator[FileInfo]:
+        """Async generator over all files of a folder, fetching page after page."""
+        cursor: Optional[str] = None
+        while True:
+            page = await self.list(
+                path,
+                recursive=recursive,
+                pattern=pattern,
+                cursor=cursor,
+                project_id=project_id,
+                execution_identifier=execution_identifier,
+            )
+            for file in page.files:
+                yield file
+            if page.next_cursor is None:
+                return
+            cursor = page.next_cursor
+
+    async def create_folder(
+        self,
+        path: str,
+        *,
+        project_id: Optional[int] = None,
+        execution_identifier: Optional[str] = None,
+    ) -> FolderInfo:
+        """Create a folder with all missing parents (like ``mkdir -p``; idempotent)."""
+        pid, eid = self._resolve_scope(project_id, execution_identifier)
+        return await self._rpc(
+            "CreateFolder",
+            file_pb2.FolderCreateRequest(project_id=pid, execution_identifier=eid, path=path),
+            "folder",
+        )
+
+    async def move(
+        self,
+        target: FileTarget,
+        destination_path: str,
+        *,
+        on_conflict: Optional[OnConflict] = None,
+        project_id: Optional[int] = None,
+        execution_identifier: Optional[str] = None,
+    ) -> FileInfo:
+        """Move and/or rename a file; its id never changes.
+
+        An existing folder or a trailing ``/`` moves the file into that folder keeping its name,
+        anything else is the new full path. Missing folders are created. ``on_conflict``
+        defaults to ``"fail"``.
+        """
+        pid, eid = self._resolve_scope(project_id, execution_identifier)
+        request = file_pb2.FileMoveRequest(
+            project_id=pid,
+            execution_identifier=eid,
+            destination_path=destination_path,
+            on_conflict=_strategy(on_conflict),
+        )
+        _target(request, target)
+        return await self._rpc("MoveFile", request, "file")
+
+    async def rename(
+        self,
+        target: FileTarget,
+        new_name: str,
+        *,
+        on_conflict: Optional[OnConflict] = None,
+        project_id: Optional[int] = None,
+        execution_identifier: Optional[str] = None,
+    ) -> FileInfo:
+        """Rename a file within its folder."""
+        if not new_name or "/" in new_name:
+            raise ValueError("new_name must be a plain file name without '/'")
+        scope = dict(project_id=project_id, execution_identifier=execution_identifier)
+        file = await self._require_file(target, **scope)
+        folder, _ = _split_path(file.path)
+        return await self.move(
+            file.id, f"{folder}/{new_name}", on_conflict=on_conflict, **scope
+        )
+
+    async def _require_file(self, target: FileTarget, **scope: Any) -> FileInfo:
+        file = await self.get_file(target, **scope)
+        if file is None:
+            raise RuntimeError("storage_object_not_found", f"No file found at {target!r}")
+        return file
+
+    async def copy(
+        self,
+        target: FileTarget,
+        destination_path: str,
+        *,
+        on_conflict: Optional[OnConflict] = None,
+        project_id: Optional[int] = None,
+        execution_identifier: Optional[str] = None,
+    ) -> FileInfo:
+        """Copy a file and return the NEW file's metadata.
+
+        The content is streamed through the client (download, then upload), so large files need
+        not fit in memory; the content type is kept. ``destination_path`` follows the rules of
+        :meth:`move`. ``on_conflict`` defaults to ``"fail"``.
+        """
+        scope = dict(project_id=project_id, execution_identifier=execution_identifier)
+        source = await self._require_file(target, **scope)
+        folder_path, file_name = _split_path(destination_path)
+        into_folder = destination_path in ("", "/") or destination_path.endswith("/")
+        if not into_folder:
+            existing = await self.stat(destination_path, **scope)
+            into_folder = existing is not None and existing.kind == "folder"
+        if into_folder:
+            folder_path, file_name = destination_path, source.file_name
+        _, chunks = await self.download_stream(source.id, **scope)
+        return await self.upload(
+            file_name,
+            source.content_type,
+            chunks,
+            folder_path=folder_path or "/",
+            on_conflict=on_conflict or ConflictStrategy.FAIL,
+            **scope,
+        )
+
+    async def delete(
+        self,
+        target: FileTarget,
+        *,
+        project_id: Optional[int] = None,
+        execution_identifier: Optional[str] = None,
+    ) -> FileInfo:
+        """Delete a file by id or path and return its metadata."""
+        pid, eid = self._resolve_scope(project_id, execution_identifier)
+        request = file_pb2.FileDeleteRequest(project_id=pid, execution_identifier=eid)
+        _target(request, target)
+        return await self._rpc("DeleteFile", request, "file")
+
+    async def move_folder(
+        self,
+        path: str,
+        destination_path: str,
+        *,
+        project_id: Optional[int] = None,
+        execution_identifier: Optional[str] = None,
+    ) -> FolderInfo:
+        """Move and/or rename a folder with everything inside it (same rules as :meth:`move`)."""
+        pid, eid = self._resolve_scope(project_id, execution_identifier)
+        return await self._rpc(
+            "MoveFolder",
+            file_pb2.FolderMoveRequest(
+                project_id=pid,
+                execution_identifier=eid,
+                path=path,
+                destination_path=destination_path,
+            ),
+            "folder",
+        )
+
+    async def delete_folder(
+        self,
+        path: str,
+        *,
+        recursive: bool = False,
+        project_id: Optional[int] = None,
+        execution_identifier: Optional[str] = None,
+    ) -> FolderDeleteResult:
+        """Delete a folder. Without ``recursive`` only an empty folder is deleted."""
+        pid, eid = self._resolve_scope(project_id, execution_identifier)
+        result = await self._rpc(
+            "DeleteFolder",
+            file_pb2.FolderDeleteRequest(
+                project_id=pid, execution_identifier=eid, path=path, recursive=recursive
+            ),
+            "result",
+        )
+        return FolderDeleteResult(
+            deleted_files=int(result.deleted_files), deleted_folders=int(result.deleted_folders)
+        )

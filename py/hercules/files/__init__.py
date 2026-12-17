@@ -1,4 +1,11 @@
 from hercules.files.file_client import (
+    ConflictStrategy,
+    FileListing,
+    FileStat,
+    FileTarget,
+    FolderDeleteResult,
+    FolderInfo,
+    OnConflict,
     FileClient,
     FileClientConnection,
     FileDownload,
@@ -10,6 +17,13 @@ from hercules.files.file_client import (
 )
 
 __all__ = [
+    "ConflictStrategy",
+    "FileListing",
+    "FileStat",
+    "FileTarget",
+    "FolderDeleteResult",
+    "FolderInfo",
+    "OnConflict",
     "FileClient",
     "FileClientConnection",
     "FileDownload",

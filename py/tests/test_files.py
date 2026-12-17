@@ -12,7 +12,13 @@ import pytest
 from hercules import Action, RuntimeError as HerculesError
 from hercules._tucana.helpers import to_allowed_value
 from hercules.actions.execution import handle
-from hercules.files import FileClient, FileClientConnection, build_file_struct, build_file_value
+from hercules.files import (
+    ConflictStrategy,
+    FileClient,
+    FileClientConnection,
+    build_file_struct,
+    build_file_value,
+)
 from hercules.internal.jwt import build_logon_token
 from tucana.generated.aquila import action_pb2, file_pb2, file_pb2_grpc
 from tucana.generated.shared import errors_pb2, file_pb2 as shared_file_pb2
@@ -83,6 +89,8 @@ class FakeFileService(file_pb2_grpc.ActionFileServiceServicer):
         self.downloads = []
         self.upload_response = None
         self.download_response = None
+        self.calls = []  # (rpc name, request) of the tree operations
+        self.responses = {}  # rpc name -> response (or a list of responses, one per call)
 
     async def RequestUpload(self, request, context):
         self.uploads.append((request, dict(context.invocation_metadata())))
@@ -97,6 +105,20 @@ class FakeFileService(file_pb2_grpc.ActionFileServiceServicer):
                 url=f"{self.base}/download?sig=x", url_expires_at=123, file=_committed()
             )
         )
+
+
+def _tree_rpc(name):
+    async def rpc(self, request, context):
+        self.calls.append((name, request))
+        response = self.responses[name]
+        return response.pop(0) if isinstance(response, list) else response
+
+    rpc.__name__ = name
+    return rpc
+
+
+for _name in ("Stat", "ListFolder", "CreateFolder", "MoveFile", "DeleteFile", "MoveFolder", "DeleteFolder"):
+    setattr(FakeFileService, _name, _tree_rpc(_name))
 
 
 @contextlib.asynccontextmanager
@@ -226,6 +248,8 @@ async def test_upload_iterables(rig):
 async def test_upload_parses_expires_at(rig):
     files, _, http_state, _ = rig
     http_state.body = UPLOAD_JSON.replace(b'"expires_at": null', b'"expires_at": 1234')
+    assert (await files.upload("a", "x", "d", **SCOPE)).expires_at == 1234
+    http_state.body = UPLOAD_JSON.replace(b'null', b'"1970-01-01T01:00:01.234+01:00"')
     assert (await files.upload("a", "x", "d", **SCOPE)).expires_at == 1234
 
 
@@ -408,3 +432,306 @@ def test_action_files_not_connected():
     action = Action("a", "1", None, "me", "i", "d", [])
     with pytest.raises(Exception, match="Not connected"):
         _run(action.files.upload("a", "x", b"", **SCOPE))
+
+
+# -- folders and the file tree ---------------------------------------------------------
+
+
+def _folder(path="/exports", **kw):
+    return shared_file_pb2.FolderMetadata(**{"id": 5, "name": path.rsplit("/", 1)[-1], "path": path, **kw})
+
+
+def _last(service):
+    return service.calls[-1]
+
+
+@async_test
+async def test_upload_folder_path_and_on_conflict(rig):
+    files, service, http_state, _ = rig
+    http_state.body = UPLOAD_JSON.replace(b'"expires_at"', b'"path": "/exports/committed.txt", "expires_at"')
+    result = await files.upload(
+        "scans/a.txt", "text/plain", "d", folder_path="/exports", on_conflict="replace", **SCOPE
+    )
+    assert result.path == "/exports/committed.txt"
+    request = service.uploads[0][0]
+    assert (request.file_name, request.folder_path) == ("scans/a.txt", "/exports")
+    assert request.on_conflict == shared_file_pb2.FileConflict.REPLACE
+    await files.upload("a", "x", "d", on_conflict=ConflictStrategy.FAIL, **SCOPE)
+    assert service.uploads[1][0].on_conflict == shared_file_pb2.FileConflict.FAIL
+    assert service.uploads[1][0].folder_path == ""
+    await files.upload("a", "x", "d", **SCOPE)
+    assert service.uploads[2][0].on_conflict == shared_file_pb2.FileConflict.UNKNOWN
+
+
+@async_test
+async def test_upload_rejects_invalid_on_conflict(rig):
+    files, _, _, _ = rig
+    with pytest.raises(ValueError, match="on_conflict"):
+        await files.upload("a", "x", "d", on_conflict="overwrite", **SCOPE)
+
+
+@async_test
+async def test_sagittarius_rejection_exposes_code_and_category(rig):
+    files, service, _, _ = rig
+    service.upload_response = file_pb2.FileUploadUrlResponse(
+        failure=errors_pb2.Error(code="AQ-FILE-0003", category="storage_name_taken", message="taken")
+    )
+    with pytest.raises(HerculesError) as exc:
+        await files.upload("a", "x", "d", on_conflict="fail", **SCOPE)
+    assert exc.value.code == "AQ-FILE-0003"
+    assert exc.value.category == "storage_name_taken"
+    assert exc.value.description == "taken"
+
+
+@async_test
+async def test_stat_by_id_and_path(rig):
+    files, service, _, _ = rig
+    service.responses["Stat"] = [
+        file_pb2.FileStatResponse(stat=file_pb2.FileStat(file=_committed(path="/a/committed.txt"))),
+        file_pb2.FileStatResponse(stat=file_pb2.FileStat(folder=_folder("/a"))),
+        file_pb2.FileStatResponse(stat=file_pb2.FileStat()),
+    ]
+    by_id = await files.stat(42, **SCOPE)
+    assert by_id.kind == "file" and by_id.folder is None and by_id.file.path == "/a/committed.txt"
+    request = _last(service)[1]
+    assert (request.file_id, request.project_id, request.execution_identifier) == (42, 7, "exec-9")
+    by_path = await files.stat("/a", **SCOPE)
+    assert by_path.kind == "folder" and by_path.folder == _folder("/a") and by_path.file is None
+    assert _last(service)[1].path == "/a" and _last(service)[1].WhichOneof("target") == "path"
+    assert await files.stat("/missing", **SCOPE) is None
+
+
+@async_test
+async def test_get_file(rig):
+    files, service, _, _ = rig
+    service.responses["Stat"] = [
+        file_pb2.FileStatResponse(stat=file_pb2.FileStat(file=_committed())),
+        file_pb2.FileStatResponse(stat=file_pb2.FileStat(folder=_folder())),
+        file_pb2.FileStatResponse(stat=file_pb2.FileStat()),
+    ]
+    assert await files.get_file(42, **SCOPE) == _committed()
+    assert await files.get_file("/exports", **SCOPE) is None
+    assert await files.get_file("/nope", **SCOPE) is None
+
+
+@async_test
+async def test_stat_failure_and_bad_target(rig):
+    files, service, _, _ = rig
+    service.responses["Stat"] = file_pb2.FileStatResponse(
+        failure=errors_pb2.Error(code="AQ-FILE-0003", category="invalid_storage_path", message="bad")
+    )
+    with pytest.raises(HerculesError) as exc:
+        await files.stat("a//b", **SCOPE)
+    assert exc.value.category == "invalid_storage_path"
+    with pytest.raises(TypeError):
+        await files.stat(1.5, **SCOPE)
+
+
+@async_test
+async def test_list_one_page(rig):
+    files, service, _, _ = rig
+    service.responses["ListFolder"] = file_pb2.FolderListResponse(
+        listing=shared_file_pb2.FolderListing(
+            files=[_committed()], folders=[_folder()], next_cursor="c1"
+        )
+    )
+    page = await files.list("/exports", recursive=True, pattern="*.txt", limit=10, cursor="c0", **SCOPE)
+    assert page.files == [_committed()] and page.folders == [_folder()] and page.next_cursor == "c1"
+    request = _last(service)[1]
+    assert (request.path, request.recursive, request.pattern, request.limit, request.cursor) == (
+        "/exports", True, "*.txt", 10, "c0"
+    )
+    assert (request.project_id, request.execution_identifier) == (7, "exec-9")
+
+    service.responses["ListFolder"] = file_pb2.FolderListResponse(listing=shared_file_pb2.FolderListing())
+    page = await files.list(**SCOPE)
+    assert page.files == [] and page.next_cursor is None
+    assert not _last(service)[1].HasField("cursor") and _last(service)[1].path == "/"
+
+
+@async_test
+async def test_list_missing_folder_error(rig):
+    files, service, _, _ = rig
+    service.responses["ListFolder"] = file_pb2.FolderListResponse(
+        failure=errors_pb2.Error(code="AQ-FILE-0003", category="storage_folder_not_found", message="no")
+    )
+    with pytest.raises(HerculesError) as exc:
+        await files.list("/nope", **SCOPE)
+    assert exc.value.category == "storage_folder_not_found"
+
+
+@async_test
+async def test_list_all_follows_cursors(rig):
+    files, service, _, _ = rig
+    service.responses["ListFolder"] = [
+        file_pb2.FolderListResponse(
+            listing=shared_file_pb2.FolderListing(files=[_committed(id=1), _committed(id=2)], next_cursor="p2")
+        ),
+        file_pb2.FolderListResponse(listing=shared_file_pb2.FolderListing(files=[_committed(id=3)])),
+    ]
+    ids = [f.id async for f in files.list_all("/x", recursive=True, pattern="*", **SCOPE)]
+    assert ids == [1, 2, 3]
+    first, second = (c[1] for c in service.calls if c[0] == "ListFolder")
+    assert not first.HasField("cursor") and second.cursor == "p2"
+    assert second.recursive and second.pattern == "*"
+
+
+@async_test
+async def test_create_folder(rig):
+    files, service, _, _ = rig
+    service.responses["CreateFolder"] = file_pb2.FolderCreateResponse(folder=_folder("/a/b"))
+    assert await files.create_folder("/a/b", **SCOPE) == _folder("/a/b")
+    request = _last(service)[1]
+    assert (request.path, request.project_id, request.execution_identifier) == ("/a/b", 7, "exec-9")
+
+
+@async_test
+async def test_move_and_rename(rig):
+    files, service, _, _ = rig
+    moved = _committed(path="/archive/committed.txt")
+    service.responses["MoveFile"] = file_pb2.FileMoveResponse(file=moved)
+    assert await files.move(42, "/archive/", on_conflict="rename", **SCOPE) == moved
+    request = _last(service)[1]
+    assert (request.file_id, request.destination_path) == (42, "/archive/")
+    assert request.on_conflict == shared_file_pb2.FileConflict.RENAME
+    await files.move("/a/x.txt", "/b/y.txt", **SCOPE)
+    request = _last(service)[1]
+    assert request.path == "/a/x.txt" and request.on_conflict == shared_file_pb2.FileConflict.UNKNOWN
+
+    # rename resolves the folder through stat and moves within it
+    service.responses["Stat"] = file_pb2.FileStatResponse(
+        stat=file_pb2.FileStat(file=_committed(path="/a/b/old.txt"))
+    )
+    await files.rename("/a/b/old.txt", "new.txt", on_conflict="fail", **SCOPE)
+    request = _last(service)[1]
+    assert (request.file_id, request.destination_path) == (42, "/a/b/new.txt")
+    assert request.on_conflict == shared_file_pb2.FileConflict.FAIL
+    with pytest.raises(ValueError):
+        await files.rename(42, "a/b.txt", **SCOPE)
+
+
+@async_test
+async def test_rename_file_in_root_and_missing(rig):
+    files, service, _, _ = rig
+    service.responses["Stat"] = file_pb2.FileStatResponse(
+        stat=file_pb2.FileStat(file=_committed(path="/old.txt"))
+    )
+    service.responses["MoveFile"] = file_pb2.FileMoveResponse(file=_committed())
+    await files.rename(42, "new.txt", **SCOPE)
+    assert _last(service)[1].destination_path == "/new.txt"
+
+    service.responses["Stat"] = file_pb2.FileStatResponse(stat=file_pb2.FileStat())
+    with pytest.raises(HerculesError) as exc:
+        await files.rename("/nope", "x", **SCOPE)
+    assert exc.value.code == "storage_object_not_found"
+
+
+@async_test
+async def test_move_conflict_error(rig):
+    files, service, _, _ = rig
+    service.responses["MoveFile"] = file_pb2.FileMoveResponse(
+        failure=errors_pb2.Error(code="AQ-FILE-0003", category="storage_name_taken", message="taken")
+    )
+    with pytest.raises(HerculesError) as exc:
+        await files.move(1, "/x", **SCOPE)
+    assert exc.value.category == "storage_name_taken"
+
+
+@async_test
+async def test_delete(rig):
+    files, service, _, _ = rig
+    service.responses["DeleteFile"] = file_pb2.FileDeleteResponse(file=_committed())
+    assert await files.delete("/a/x.txt", **SCOPE) == _committed()
+    assert _last(service)[1].path == "/a/x.txt"
+    await files.delete(42, **SCOPE)
+    assert _last(service)[1].file_id == 42
+
+
+@async_test
+async def test_move_folder(rig):
+    files, service, _, _ = rig
+    service.responses["MoveFolder"] = file_pb2.FolderMoveResponse(folder=_folder("/b/a"))
+    assert await files.move_folder("/a", "/b/", **SCOPE) == _folder("/b/a")
+    request = _last(service)[1]
+    assert (request.path, request.destination_path) == ("/a", "/b/")
+
+
+@async_test
+async def test_delete_folder(rig):
+    files, service, _, _ = rig
+    service.responses["DeleteFolder"] = file_pb2.FolderDeleteResponse(
+        result=file_pb2.FolderDeleteResult(deleted_files=3, deleted_folders=2)
+    )
+    result = await files.delete_folder("/a", recursive=True, **SCOPE)
+    assert (result.deleted_files, result.deleted_folders) == (3, 2)
+    assert _last(service)[1].recursive is True
+    await files.delete_folder("/a", **SCOPE)
+    assert _last(service)[1].recursive is False
+    service.responses["DeleteFolder"] = file_pb2.FolderDeleteResponse(
+        failure=errors_pb2.Error(code="AQ-FILE-0003", category="storage_folder_not_empty", message="x")
+    )
+    with pytest.raises(HerculesError) as exc:
+        await files.delete_folder("/a", **SCOPE)
+    assert exc.value.category == "storage_folder_not_empty"
+
+
+@async_test
+async def test_copy_streams_download_into_upload_keeping_content_type(rig):
+    files, service, http_state, _ = rig
+    src = _committed(path="/a/committed.txt", content_type="image/png")
+    service.responses["Stat"] = [
+        file_pb2.FileStatResponse(stat=file_pb2.FileStat(file=src)),  # source
+        file_pb2.FileStatResponse(stat=file_pb2.FileStat()),  # destination: nothing there
+    ]
+    service.download_response = file_pb2.FileDownloadUrlResponse(
+        download=file_pb2.FileDownloadUrl(url=f"{http_state.base}/download?sig=x", file=src)
+    )
+    # the mock serves the same body for GET and PUT: valid upload JSON doubles as the content
+    await files.copy("/a/committed.txt", "/b/copy.png", **SCOPE)
+    upload, _ = service.uploads[0]
+    assert (upload.file_name, upload.folder_path, upload.content_type) == ("copy.png", "/b", "image/png")
+    assert upload.on_conflict == shared_file_pb2.FileConflict.FAIL
+    assert service.downloads[0][0].id == 42
+    methods = [r[0] for r in http_state.received]
+    assert methods == ["GET", "PUT"]
+    assert http_state.received[1][3] == UPLOAD_JSON
+    assert http_state.received[1][2]["Content-Type"] == "image/png"
+
+
+@async_test
+async def test_copy_into_existing_folder_keeps_name(rig):
+    files, service, http_state, _ = rig
+    src = _committed(path="/a/committed.txt")
+    service.responses["Stat"] = [
+        file_pb2.FileStatResponse(stat=file_pb2.FileStat(file=src)),
+        file_pb2.FileStatResponse(stat=file_pb2.FileStat(folder=_folder("/b"))),
+        file_pb2.FileStatResponse(stat=file_pb2.FileStat(file=src)),
+    ]
+    service.download_response = file_pb2.FileDownloadUrlResponse(
+        download=file_pb2.FileDownloadUrl(url=f"{http_state.base}/download?sig=x", file=src)
+    )
+    await files.copy(42, "/b", on_conflict="rename", **SCOPE)
+    upload = service.uploads[0][0]
+    assert (upload.file_name, upload.folder_path) == ("committed.txt", "/b")
+    assert upload.on_conflict == shared_file_pb2.FileConflict.RENAME
+    await files.copy(42, "/c/", **SCOPE)  # trailing slash: no destination stat needed
+    upload = service.uploads[1][0]
+    assert (upload.file_name, upload.folder_path) == ("committed.txt", "/c/")
+
+
+@async_test
+async def test_copy_missing_source(rig):
+    files, service, http_state, _ = rig
+    service.responses["Stat"] = file_pb2.FileStatResponse(stat=file_pb2.FileStat())
+    with pytest.raises(HerculesError) as exc:
+        await files.copy("/nope", "/x", **SCOPE)
+    assert exc.value.code == "storage_object_not_found"
+    assert service.uploads == [] and http_state.received == []
+
+
+@async_test
+async def test_tree_calls_require_context(rig):
+    files, _, _, _ = rig
+    for call in (files.stat(1), files.list("/"), files.create_folder("/a"), files.delete(1)):
+        with pytest.raises(Exception, match="No execution context"):
+            await call

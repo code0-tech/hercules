@@ -55,8 +55,9 @@ pub use error::{HerculesError, Result};
 pub use event::{Event, RuntimeEvent};
 pub use events::HerculesEvent;
 pub use files::{
-    DownloadUrl, FILE_TRANSFER_FAILED, FileClient, FileScope, UploadOptions, build_file_struct,
-    build_file_value,
+    ConflictStrategy, DownloadUrl, FILE_TRANSFER_FAILED, FileClient, FileInfo, FileScope,
+    FileTarget, FolderDeleteResult, FolderInfo, ListOptions, StatEntry, UploadOptions,
+    build_file_struct, build_file_value,
 };
 pub use function::{Function, RuntimeFunction, RuntimeFunctionHandler, RuntimeFunctionReturn};
 pub use meta::DataTypeMeta;

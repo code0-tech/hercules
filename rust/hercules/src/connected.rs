@@ -824,9 +824,14 @@ fn error_result(
     version: &str,
 ) -> node_execution_result::Result {
     match err {
-        HerculesError::Runtime { code, description } => node_execution_result::Result::Error(
-            wire_error(code, description.unwrap_or_default(), finished_at, version),
-        ),
+        HerculesError::Runtime {
+            code, description, ..
+        } => node_execution_result::Result::Error(wire_error(
+            code,
+            description.unwrap_or_default(),
+            finished_at,
+            version,
+        )),
         other => node_execution_result::Result::Error(wire_error(
             "UNKNOWN_ERROR".into(),
             other.to_string(),
@@ -1203,7 +1208,9 @@ mod tests {
             },
         );
         match failure_rx.await.unwrap() {
-            Err(HerculesError::Runtime { code, description }) => {
+            Err(HerculesError::Runtime {
+                code, description, ..
+            }) => {
                 assert_eq!(code, "BOOM");
                 assert_eq!(description.as_deref(), Some("kaboom"));
             }

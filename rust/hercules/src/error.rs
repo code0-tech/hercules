@@ -12,6 +12,9 @@ pub enum HerculesError {
     Runtime {
         code: String,
         description: Option<String>,
+        /// Machine-readable sub-code, e.g. `storage_name_taken` for a file call
+        /// Sagittarius rejected (`code` is then `AQ-FILE-0003`).
+        category: Option<String>,
     },
 
     #[error("{0}")]
@@ -74,6 +77,32 @@ impl HerculesError {
         Self::Runtime {
             code: code.into(),
             description: description.into(),
+            category: None,
+        }
+    }
+
+    /// Sets the [`category`](HerculesError::Runtime::category) of a [`HerculesError::Runtime`];
+    /// other variants are returned unchanged.
+    pub fn with_category(mut self, new_category: impl Into<Option<String>>) -> Self {
+        if let Self::Runtime { category, .. } = &mut self {
+            *category = new_category.into();
+        }
+        self
+    }
+
+    /// The error's `code` if it is a [`HerculesError::Runtime`].
+    pub fn code(&self) -> Option<&str> {
+        match self {
+            Self::Runtime { code, .. } => Some(code),
+            _ => None,
+        }
+    }
+
+    /// The error's `category` if it is a [`HerculesError::Runtime`] that has one.
+    pub fn category(&self) -> Option<&str> {
+        match self {
+            Self::Runtime { category, .. } => category.as_deref(),
+            _ => None,
         }
     }
 }

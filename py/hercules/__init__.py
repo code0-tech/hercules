@@ -67,6 +67,13 @@ from hercules.models.function import FunctionParameterProps, FunctionProps
 from hercules.models.runtime_event import RuntimeEventProps, RuntimeEventRunnable
 from hercules.models.runtime_function import RuntimeFunctionProps, RuntimeFunctionRunnable
 from hercules.files import (
+    ConflictStrategy,
+    FileListing,
+    FileStat,
+    FileTarget,
+    FolderDeleteResult,
+    FolderInfo,
+    OnConflict,
     FileClient,
     FileDownload,
     FileDownloadUrl,
@@ -95,6 +102,8 @@ __all__ = [
     "FunctionProps", "FunctionParameterProps", "RuntimeFunctionProps",
     "RuntimeFunctionRunnable", "DataTypeProps", "DataTypeRunnable", "EventModel",
     "EventSettingProps", "RuntimeEventProps", "RuntimeEventRunnable",
+    "ConflictStrategy", "FileListing", "FileStat", "FileTarget", "FolderDeleteResult",
+    "FolderInfo", "OnConflict",
     "FileClient", "FileDownload", "FileDownloadUrl", "FileInfo", "FileValue",
     "build_file_struct", "build_file_value",
     "Action", "is_export_mode", "registered_actions",

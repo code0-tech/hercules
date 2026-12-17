@@ -15,6 +15,7 @@ import {Action} from "../src/action";
 import {handle} from "../src/actions/Execution";
 import {buildFileStruct, buildFileValue, FileClient, type FileInfo} from "../src/files/file-client";
 import {RuntimeError} from "../src/types";
+import {FileRuntimeError} from "../src/files";
 
 const committed: FileInfo = {
     id: 42n,
@@ -22,6 +23,7 @@ const committed: FileInfo = {
     contentType: "text/plain",
     byteSize: 11n,
     checksum: "sha256:deadbeef",
+    path: "/committed.txt",
 };
 
 interface Received {
@@ -37,7 +39,7 @@ let received: Received[];
 let respond: (req: http.IncomingMessage, res: http.ServerResponse) => void;
 
 const uploadJson = {
-    id: 42, file_name: "committed.txt", content_type: "text/plain", byte_size: 11, checksum: "sha256:deadbeef", expires_at: null,
+    id: 42, file_name: "committed.txt", content_type: "text/plain", byte_size: 11, checksum: "sha256:deadbeef", path: "/committed.txt", expires_at: null,
 };
 
 beforeAll(async () => {
@@ -64,7 +66,7 @@ beforeEach(() => {
 });
 
 /** A fake generated client recording requests and replaying scripted responses. */
-function fakeClient(opts: {upload?: FileUploadUrlResponse; download?: FileDownloadUrlResponse} = {}) {
+function fakeClient(opts: {upload?: FileUploadUrlResponse; download?: FileDownloadUrlResponse; rpc?: Record<string, (request: any) => unknown>} = {}) {
     const uploads: {request: FileUploadUrlRequest; meta?: unknown}[] = [];
     const downloads: {request: FileDownloadUrlRequest; meta?: unknown}[] = [];
     const client = {
@@ -77,8 +79,15 @@ function fakeClient(opts: {upload?: FileUploadUrlResponse; download?: FileDownlo
             return {response: opts.download ?? {data: {oneofKind: "download", download: {url: `${baseUrl}/download?sig=x`, urlExpiresAt: 0n, file: committed}}}};
         },
     };
+    const calls: {method: string; request: any; meta?: unknown}[] = [];
+    for (const [method, reply] of Object.entries(opts.rpc ?? {})) {
+        (client as any)[method] = async (request: unknown, options: {meta?: unknown}) => {
+            calls.push({method, request, meta: options.meta});
+            return {response: {data: reply(request)}};
+        };
+    }
     const files = new FileClient(() => ({client: client as never, authorization: "jwt-token"}));
-    return {files, uploads, downloads};
+    return {files, uploads, downloads, calls};
 }
 
 const scope = {projectId: 7n, executionIdentifier: "exec-9"};
@@ -149,8 +158,8 @@ describe("FileClient.upload", () => {
         expect(received[0].body.toString()).toBe("abcd");
     });
 
-    it("parses expires_at from the response", async () => {
-        respond = (_req, res) => res.end(JSON.stringify({...uploadJson, expires_at: 1234}));
+    it.each([1234, "1970-01-01T01:00:01.234+01:00"])("parses upload expiry %s", async expires_at => {
+        respond = (_req, res) => res.end(JSON.stringify({...uploadJson, expires_at}));
         const {files} = fakeClient();
         const result = await files.upload({fileName: "a", contentType: "x", content: "d", ...scope});
         expect(result.expiresAt).toBe(1234n);
@@ -273,5 +282,200 @@ describe("execution context", () => {
         handle(action, {executionIdentifier: "exec-1", functionIdentifier: "fn", parameters: [], projectId: 42n});
         await new Promise(r => setTimeout(r, 50));
         expect(uploads[0].request).toMatchObject({projectId: 42n, executionIdentifier: "exec-1"});
+    });
+});
+
+const folder = {id: 5n, name: "reports", path: "/reports"};
+const failureOf = (code: string, category: string, message = "nope") => ({oneofKind: "failure", failure: {code, category, message}});
+
+describe("folder upload options", () => {
+    it("sends folderPath and onConflict and returns the path", async () => {
+        respond = (_req, res) => res.end(JSON.stringify({...uploadJson, path: "/reports/a.txt"}));
+        const {files, uploads} = fakeClient();
+        const result = await files.upload({fileName: "a.txt", contentType: "x", content: "d", folderPath: "/reports", onConflict: "replace", ...scope});
+        expect(uploads[0].request).toMatchObject({folderPath: "/reports", onConflict: 2});
+        expect(result.path).toBe("/reports/a.txt");
+    });
+
+    it("defaults to the root and unknown conflict strategy", async () => {
+        const {files, uploads} = fakeClient();
+        await files.upload({fileName: "a.txt", contentType: "x", content: "d", ...scope});
+        expect(uploads[0].request).toMatchObject({folderPath: "", onConflict: 0});
+    });
+
+    it("rejects an unknown strategy", async () => {
+        const {files} = fakeClient();
+        await expect(files.upload({fileName: "a", contentType: "x", content: "d", onConflict: "boom" as never, ...scope})).rejects.toThrow(/onConflict/);
+    });
+});
+
+describe("FileClient folders", () => {
+    it("exposes code and category on failures", async () => {
+        const {files} = fakeClient({rpc: {createFolder: () => failureOf("AQ-FILE-0003", "storage_name_taken", "taken")}});
+        const error = await files.createFolder("/a", scope).catch(e => e);
+        expect(error).toBeInstanceOf(FileRuntimeError);
+        expect(error).toBeInstanceOf(RuntimeError);
+        expect(error).toMatchObject({code: "AQ-FILE-0003", category: "storage_name_taken"});
+    });
+
+    it("stat by path returns a file, by id a folder, or null", async () => {
+        const replies = [
+            {oneofKind: "stat", stat: {entry: {oneofKind: "file", file: committed}}},
+            {oneofKind: "stat", stat: {entry: {oneofKind: "folder", folder}}},
+            {oneofKind: "stat", stat: {entry: {oneofKind: undefined}}},
+        ];
+        const {files, calls} = fakeClient({rpc: {stat: () => replies.shift()}});
+        expect(await files.stat("/committed.txt", scope)).toEqual({kind: "file", file: committed});
+        expect(await files.stat(42, scope)).toEqual({kind: "folder", folder});
+        expect(await files.stat("/nothing", scope)).toBeNull();
+        expect(calls[0].request).toMatchObject({projectId: 7n, executionIdentifier: "exec-9", target: {oneofKind: "path", path: "/committed.txt"}});
+        expect(calls[1].request.target).toEqual({oneofKind: "fileId", fileId: 42n});
+        expect(calls[0].meta).toEqual({authorization: "jwt-token"});
+    });
+
+    it("getFile returns null for folders and missing entries", async () => {
+        const replies = [
+            {oneofKind: "stat", stat: {entry: {oneofKind: "file", file: committed}}},
+            {oneofKind: "stat", stat: {entry: {oneofKind: "folder", folder}}},
+            {oneofKind: "stat", stat: {entry: {oneofKind: undefined}}},
+        ];
+        const {files} = fakeClient({rpc: {stat: () => replies.shift()}});
+        expect(await files.getFile("/committed.txt", scope)).toBe(committed);
+        expect(await files.getFile("/reports", scope)).toBeNull();
+        expect(await files.getFile("/x", scope)).toBeNull();
+    });
+
+    it("list returns one page", async () => {
+        const {files, calls} = fakeClient({rpc: {listFolder: () => ({oneofKind: "listing", listing: {files: [committed], folders: [folder], nextCursor: "c1"}})}});
+        const page = await files.list("/", {recursive: true, pattern: "*.txt", limit: 10, ...scope});
+        expect(page).toEqual({files: [committed], folders: [folder], nextCursor: "c1"});
+        expect(calls[0].request).toMatchObject({path: "/", recursive: true, pattern: "*.txt", limit: 10});
+    });
+
+    it("listAll follows cursors", async () => {
+        const pages: Record<string, any> = {
+            "": {files: [{...committed, id: 1n}], folders: [], nextCursor: "c1"},
+            c1: {files: [{...committed, id: 2n}], folders: [], nextCursor: "c2"},
+            c2: {files: [{...committed, id: 3n}], folders: []},
+        };
+        const {files, calls} = fakeClient({rpc: {listFolder: r => ({oneofKind: "listing", listing: pages[r.cursor ?? ""]})}});
+        const ids: bigint[] = [];
+        for await (const f of files.listAll("/", {recursive: true, ...scope})) ids.push(f.id);
+        expect(ids).toEqual([1n, 2n, 3n]);
+        expect(calls.map(c => c.request.cursor)).toEqual([undefined, "c1", "c2"]);
+        expect(calls[0].request.recursive).toBe(true);
+    });
+
+    it("list of a missing folder rejects with the category", async () => {
+        const {files} = fakeClient({rpc: {listFolder: () => failureOf("AQ-FILE-0003", "storage_folder_not_found")}});
+        await expect(files.list("/nope", scope)).rejects.toMatchObject({category: "storage_folder_not_found"});
+    });
+
+    it("createFolder", async () => {
+        const {files, calls} = fakeClient({rpc: {createFolder: () => ({oneofKind: "folder", folder})}});
+        expect(await files.createFolder("/reports", scope)).toBe(folder);
+        expect(calls[0].request).toMatchObject({path: "/reports", projectId: 7n});
+    });
+
+    it("move by path and by id", async () => {
+        const moved = {...committed, path: "/reports/committed.txt"};
+        const {files, calls} = fakeClient({rpc: {moveFile: () => ({oneofKind: "file", file: moved})}});
+        expect(await files.move("/committed.txt", "/reports/", {onConflict: "rename", ...scope})).toBe(moved);
+        await files.move(42n, "/x.txt", scope);
+        expect(calls[0].request).toMatchObject({source: {oneofKind: "path", path: "/committed.txt"}, destinationPath: "/reports/", onConflict: 1});
+        expect(calls[1].request).toMatchObject({source: {oneofKind: "fileId", fileId: 42n}, onConflict: 0});
+    });
+
+    it("rename moves within the same folder", async () => {
+        const nested = {...committed, path: "/reports/2026/a.txt"};
+        const {files, calls} = fakeClient({rpc: {
+            stat: () => ({oneofKind: "stat", stat: {entry: {oneofKind: "file", file: nested}}}),
+            moveFile: () => ({oneofKind: "file", file: {...nested, path: "/reports/2026/b.txt"}}),
+        }});
+        const result = await files.rename(42n, "b.txt", {onConflict: "fail", ...scope});
+        expect(result.path).toBe("/reports/2026/b.txt");
+        const move = calls.find(c => c.method === "moveFile")!;
+        expect(move.request).toMatchObject({source: {oneofKind: "fileId", fileId: 42n}, destinationPath: "/reports/2026/b.txt", onConflict: 3});
+    });
+
+    it("rename of a root file and invalid names", async () => {
+        const {files, calls} = fakeClient({rpc: {
+            stat: () => ({oneofKind: "stat", stat: {entry: {oneofKind: "file", file: committed}}}),
+            moveFile: () => ({oneofKind: "file", file: committed}),
+        }});
+        await files.rename("/committed.txt", "z.txt", scope);
+        expect(calls.find(c => c.method === "moveFile")!.request.destinationPath).toBe("/z.txt");
+        await expect(files.rename(1, "a/b", scope)).rejects.toMatchObject({category: "InvalidArgument"});
+    });
+
+    it("rename of a missing file fails with storage_object_not_found", async () => {
+        const {files} = fakeClient({rpc: {stat: () => ({oneofKind: "stat", stat: {entry: {oneofKind: undefined}}})}});
+        await expect(files.rename("/gone", "x", scope)).rejects.toMatchObject({category: "storage_object_not_found"});
+    });
+
+    it("copy streams the download into an upload keeping the content type", async () => {
+        const source = {...committed, contentType: "image/png", fileName: "pic.png", path: "/pic.png"};
+        respond = (req, res) => {
+            if (req.method === "GET") return res.end("PNGDATA");
+            res.end(JSON.stringify({...uploadJson, id: 99, content_type: "image/png", file_name: "pic.png", path: "/backup/pic.png"}));
+        };
+        const {files, uploads, downloads} = fakeClient({
+            download: {data: {oneofKind: "download", download: {url: `${baseUrl}/download?sig=x`, urlExpiresAt: 0n, file: source}}},
+            rpc: {stat: r => r.target.path === "/pic.png"
+                ? {oneofKind: "stat", stat: {entry: {oneofKind: "file", file: source}}}
+                : {oneofKind: "stat", stat: {entry: {oneofKind: "folder", folder: {id: 1n, name: "backup", path: "/backup"}}}}},
+        });
+        const copy = await files.copy("/pic.png", "/backup", scope);
+        expect(copy.id).toBe(99n);
+        expect(downloads[0].request).toMatchObject({id: 42n});
+        expect(uploads[0].request).toMatchObject({fileName: "pic.png", contentType: "image/png", folderPath: "/backup", onConflict: 3});
+        const put = received.find(r => r.method === "PUT")!;
+        expect(put.body.toString()).toBe("PNGDATA");
+        expect(put.headers["content-type"]).toBe("image/png");
+    });
+
+    it("copy to a new file path and with a trailing slash", async () => {
+        respond = (req, res) => req.method === "GET" ? res.end("x") : res.end(JSON.stringify(uploadJson));
+        const {files, uploads} = fakeClient({rpc: {stat: r => r.target.path === "/committed.txt"
+            ? {oneofKind: "stat", stat: {entry: {oneofKind: "file", file: committed}}}
+            : {oneofKind: "stat", stat: {entry: {oneofKind: undefined}}}}});
+        await files.copy("/committed.txt", "/a/b/new.txt", {onConflict: "replace", ...scope});
+        await files.copy(42n, "/a/", scope).catch(() => undefined);
+        expect(uploads[0].request).toMatchObject({fileName: "new.txt", folderPath: "/a/b", onConflict: 2});
+    });
+
+    it("copy of a missing file fails", async () => {
+        const {files} = fakeClient({rpc: {stat: () => ({oneofKind: "stat", stat: {entry: {oneofKind: undefined}}})}});
+        await expect(files.copy("/gone", "/x", scope)).rejects.toMatchObject({category: "storage_object_not_found"});
+    });
+
+    it("delete returns the deleted file", async () => {
+        const {files, calls} = fakeClient({rpc: {deleteFile: () => ({oneofKind: "file", file: committed})}});
+        expect(await files.delete("/committed.txt", scope)).toBe(committed);
+        await files.delete(42, scope);
+        expect(calls[0].request.target).toEqual({oneofKind: "path", path: "/committed.txt"});
+        expect(calls[1].request.target).toEqual({oneofKind: "fileId", fileId: 42n});
+    });
+
+    it("moveFolder", async () => {
+        const {files, calls} = fakeClient({rpc: {moveFolder: () => ({oneofKind: "folder", folder})}});
+        expect(await files.moveFolder("/a", "/reports", scope)).toBe(folder);
+        expect(calls[0].request).toMatchObject({path: "/a", destinationPath: "/reports"});
+    });
+
+    it("deleteFolder returns counts as numbers", async () => {
+        const {files, calls} = fakeClient({rpc: {deleteFolder: () => ({oneofKind: "result", result: {deletedFiles: 3n, deletedFolders: 2n}})}});
+        expect(await files.deleteFolder("/a", {recursive: true, ...scope})).toEqual({deletedFiles: 3, deletedFolders: 2});
+        expect(calls[0].request).toMatchObject({path: "/a", recursive: true});
+    });
+
+    it("deleteFolder of a non-empty folder rejects with the category", async () => {
+        const {files} = fakeClient({rpc: {deleteFolder: () => failureOf("AQ-FILE-0003", "storage_folder_not_empty")}});
+        await expect(files.deleteFolder("/a", scope)).rejects.toMatchObject({category: "storage_folder_not_empty"});
+    });
+
+    it("requires an execution context", async () => {
+        const {files} = fakeClient({rpc: {stat: () => undefined}});
+        await expect(files.stat("/a")).rejects.toThrow(/No execution context/);
     });
 });

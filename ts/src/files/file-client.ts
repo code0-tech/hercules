@@ -1,9 +1,19 @@
 import {Readable} from "node:stream";
 import type {IActionFileServiceClient} from "@code0-tech/tucana/aquila";
-import {FileDownloadUrlRequest, FileUploadUrlRequest} from "@code0-tech/tucana/aquila";
-import type {FileMetadata, Struct} from "@code0-tech/tucana/shared";
+import {
+    FileDeleteRequest,
+    FileDownloadUrlRequest,
+    FileMoveRequest,
+    FileStatRequest,
+    FileUploadUrlRequest,
+    FolderCreateRequest,
+    FolderDeleteRequest,
+    FolderListRequest,
+    FolderMoveRequest,
+} from "@code0-tech/tucana/aquila";
+import {FileConflict_Strategy, type FileMetadata, type FolderMetadata, type Struct} from "@code0-tech/tucana/shared";
 import {constructValue, type PlainValue} from "@code0-tech/tucana/helpers";
-import {RuntimeError} from "../types";
+import {FileRuntimeError} from "./file-error";
 import {executionScope} from "../internal/execution-context";
 
 export type FileContent = Buffer | Uint8Array | string | Readable | AsyncIterable<Uint8Array | string>;
@@ -20,7 +30,63 @@ export interface FileUploadOptions extends Partial<FileScope> {
     content: FileContent;
     /** Expiry as a Date or epoch milliseconds. */
     expiresAt?: Date | number | bigint;
+    /** Base folder, created when missing. `fileName` may itself contain a relative path. Defaults to the project root. */
+    folderPath?: string;
+    /** What happens when the name is taken. Defaults to `"rename"`. */
+    onConflict?: FileConflictStrategy;
 }
+
+/** Conflict handling when a file is written to an occupied path. */
+export type FileConflictStrategy = "rename" | "replace" | "fail";
+
+/** A file or a folder, addressed by file id (`bigint`/`number`) or by absolute path (`string`). */
+export type FileTarget = bigint | number | string;
+
+export interface FileCallOptions extends Partial<FileScope> {
+}
+
+export interface FileConflictOptions extends FileCallOptions {
+    /** Defaults to `"fail"` for move, rename and copy. */
+    onConflict?: FileConflictStrategy;
+}
+
+export interface FileListOptions extends FileCallOptions {
+    recursive?: boolean;
+    /** Glob on file names: `*`, `?`, `[abc]`. */
+    pattern?: string;
+    /** Files per page (default 100, max 1000). */
+    limit?: number;
+    cursor?: string;
+}
+
+export interface FileListAllOptions extends FileCallOptions {
+    recursive?: boolean;
+    pattern?: string;
+}
+
+export interface FileListPage {
+    files: FileInfo[];
+    /** Only filled on the first page. */
+    folders: FolderInfo[];
+    nextCursor?: string;
+}
+
+export type FileStatResult =
+    | {kind: "file"; file: FileInfo}
+    | {kind: "folder"; folder: FolderInfo};
+
+export interface FolderDeleteOptions extends FileCallOptions {
+    /** Delete everything below as well. Without it only empty folders are deleted. */
+    recursive?: boolean;
+}
+
+export interface FolderDeleteResult {
+    deletedFiles: number;
+    deletedFolders: number;
+}
+
+/** A folder of a project's file tree. */
+export type FolderInfo = FolderMetadata;
 
 export interface FileDownloadOptions extends Partial<FileScope> {
 }
@@ -73,8 +139,38 @@ function toExpiresAt(expiresAt: Date | number | bigint): bigint {
     return BigInt(expiresAt instanceof Date ? expiresAt.getTime() : expiresAt);
 }
 
-function failure(error: {code: string; message: string}): RuntimeError {
-    return new RuntimeError(error.code, error.message);
+/** Rails returns ISO 8601. Older transfer endpoints used epoch milliseconds. */
+function uploadExpiry(value: UploadResponseBody["expires_at"]): bigint | undefined {
+    if (value == null) return undefined;
+    if (typeof value === "number" || /^\d+$/.test(value)) return BigInt(value);
+    const millis = Date.parse(value);
+    if (!Number.isFinite(millis)) throw new FileRuntimeError("FILE_TRANSFER_FAILED", "Invalid upload expiry");
+    return BigInt(millis);
+}
+
+function failure(error: {code: string; message: string; category?: string}): FileRuntimeError {
+    return new FileRuntimeError(error.code, error.message, error.category);
+}
+
+const STRATEGIES: Record<FileConflictStrategy, FileConflict_Strategy> = {
+    rename: FileConflict_Strategy.RENAME,
+    replace: FileConflict_Strategy.REPLACE,
+    fail: FileConflict_Strategy.FAIL,
+};
+
+function toStrategy(onConflict: FileConflictStrategy | undefined): FileConflict_Strategy {
+    if (onConflict === undefined) return FileConflict_Strategy.UNKNOWN;
+    const strategy = STRATEGIES[onConflict];
+    if (strategy === undefined) throw new Error(`Unknown onConflict "${onConflict}", expected rename, replace or fail`);
+    return strategy;
+}
+
+function isId(target: FileTarget): target is bigint | number {
+    return typeof target !== "string";
+}
+
+function lastSegment(path: string): string {
+    return path.split("/").filter(Boolean).pop() ?? "";
 }
 
 /** Wire format of the committed file the upload URL answers with. */
@@ -84,12 +180,13 @@ interface UploadResponseBody {
     content_type: string;
     byte_size: number | string;
     checksum: string;
+    path?: string;
     expires_at?: number | string | null;
 }
 
-async function httpError(action: string, response: Response): Promise<RuntimeError> {
+async function httpError(action: string, response: Response): Promise<FileRuntimeError> {
     const text = await response.text().catch(() => "");
-    return new RuntimeError("FILE_TRANSFER_FAILED", `${action} failed with HTTP ${response.status}${text ? `: ${text}` : ""}`);
+    return new FileRuntimeError("FILE_TRANSFER_FAILED", `${action} failed with HTTP ${response.status}${text ? `: ${text}` : ""}`);
 }
 
 /** Body and, when cheaply known, byte length for a `fetch` upload. */
@@ -126,7 +223,7 @@ export class FileClient {
         return {projectId: BigInt(projectId), executionIdentifier};
     }
 
-    /** Upload a file and resolve with the committed metadata. Rejects with a {@link RuntimeError} if Aquila or the upload refuses it. */
+    /** Upload a file and resolve with the committed metadata. Rejects with a {@link FileRuntimeError} if Aquila or the upload refuses it. */
     async upload(options: FileUploadOptions): Promise<FileInfo> {
         const scope = this._resolveScope(options);
         const {client, authorization} = this._connect();
@@ -137,6 +234,8 @@ export class FileClient {
                 expiresAt: options.expiresAt === undefined ? undefined : toExpiresAt(options.expiresAt),
                 projectId: scope.projectId,
                 executionIdentifier: scope.executionIdentifier,
+                folderPath: options.folderPath ?? "",
+                onConflict: toStrategy(options.onConflict),
             }),
             {meta: {authorization}},
         );
@@ -159,7 +258,8 @@ export class FileClient {
             contentType: json.content_type,
             byteSize: BigInt(json.byte_size),
             checksum: json.checksum,
-            expiresAt: json.expires_at === null || json.expires_at === undefined ? undefined : BigInt(json.expires_at),
+            path: json.path ?? "",
+            expiresAt: uploadExpiry(json.expires_at),
         };
     }
 
@@ -211,5 +311,198 @@ export class FileClient {
         const chunks: Buffer[] = [];
         for await (const chunk of content) chunks.push(Buffer.from(chunk));
         return {metadata, content: Buffer.concat(chunks)};
+    }
+
+    /** Metadata of the file (by id or path) or folder (by path) at `target`, or `null` when nothing exists. */
+    async stat(target: FileTarget, options: FileCallOptions = {}): Promise<FileStatResult | null> {
+        const scope = this._resolveScope(options);
+        const {client, authorization} = this._connect();
+        const {response} = await client.stat(
+            FileStatRequest.create({
+                projectId: scope.projectId,
+                executionIdentifier: scope.executionIdentifier,
+                target: isId(target)
+                    ? {oneofKind: "fileId", fileId: BigInt(target)}
+                    : {oneofKind: "path", path: target},
+            }),
+            {meta: {authorization}},
+        );
+        if (response.data.oneofKind === "failure") throw failure(response.data.failure);
+        if (response.data.oneofKind !== "stat") throw new Error("Received file stat response with no result");
+        const entry = response.data.stat.entry;
+        if (entry.oneofKind === "file") return {kind: "file", file: entry.file};
+        if (entry.oneofKind === "folder") return {kind: "folder", folder: entry.folder};
+        return null;
+    }
+
+    /** The file at `target`, or `null` when it is missing or a folder. */
+    async getFile(target: FileTarget, options: FileCallOptions = {}): Promise<FileInfo | null> {
+        const result = await this.stat(target, options);
+        return result?.kind === "file" ? result.file : null;
+    }
+
+    /** One page of a folder listing. Listing a missing folder rejects with category `storage_folder_not_found`. */
+    async list(path: string, options: FileListOptions = {}): Promise<FileListPage> {
+        const scope = this._resolveScope(options);
+        const {client, authorization} = this._connect();
+        const {response} = await client.listFolder(
+            FolderListRequest.create({
+                projectId: scope.projectId,
+                executionIdentifier: scope.executionIdentifier,
+                path,
+                recursive: options.recursive ?? false,
+                pattern: options.pattern ?? "",
+                limit: options.limit ?? 0,
+                cursor: options.cursor,
+            }),
+            {meta: {authorization}},
+        );
+        if (response.data.oneofKind === "failure") throw failure(response.data.failure);
+        if (response.data.oneofKind !== "listing") throw new Error("Received folder list response with no result");
+        const {listing} = response.data;
+        return {files: listing.files, folders: listing.folders, nextCursor: listing.nextCursor || undefined};
+    }
+
+    /** Iterate over every file of a folder across all pages. */
+    async* listAll(path: string, options: FileListAllOptions = {}): AsyncGenerator<FileInfo, void, undefined> {
+        let cursor: string | undefined;
+        do {
+            const page = await this.list(path, {...options, cursor});
+            yield* page.files;
+            cursor = page.nextCursor;
+        } while (cursor !== undefined);
+    }
+
+    /** Create a folder with all missing parents (`mkdir -p`). Idempotent. */
+    async createFolder(path: string, options: FileCallOptions = {}): Promise<FolderInfo> {
+        const scope = this._resolveScope(options);
+        const {client, authorization} = this._connect();
+        const {response} = await client.createFolder(
+            FolderCreateRequest.create({projectId: scope.projectId, executionIdentifier: scope.executionIdentifier, path}),
+            {meta: {authorization}},
+        );
+        if (response.data.oneofKind === "failure") throw failure(response.data.failure);
+        if (response.data.oneofKind !== "folder") throw new Error("Received folder create response with no result");
+        return response.data.folder;
+    }
+
+    /**
+     * Move and/or rename a file. `destinationPath` is an existing folder or ends in `/` (move into it keeping the name),
+     * else the new full path. Missing folders are created. The file id does not change.
+     */
+    async move(target: FileTarget, destinationPath: string, options: FileConflictOptions = {}): Promise<FileInfo> {
+        const scope = this._resolveScope(options);
+        const {client, authorization} = this._connect();
+        const {response} = await client.moveFile(
+            FileMoveRequest.create({
+                projectId: scope.projectId,
+                executionIdentifier: scope.executionIdentifier,
+                source: isId(target)
+                    ? {oneofKind: "fileId", fileId: BigInt(target)}
+                    : {oneofKind: "path", path: target},
+                destinationPath,
+                onConflict: toStrategy(options.onConflict),
+            }),
+            {meta: {authorization}},
+        );
+        if (response.data.oneofKind === "failure") throw failure(response.data.failure);
+        if (response.data.oneofKind !== "file") throw new Error("Received file move response with no result");
+        return response.data.file;
+    }
+
+    /** Rename a file within its folder. `newName` is a plain name without `/`. */
+    async rename(target: FileTarget, newName: string, options: FileConflictOptions = {}): Promise<FileInfo> {
+        if (newName === "" || newName.includes("/")) {
+            throw new FileRuntimeError("AQ-FILE-0002", "newName must be a plain file name without '/'", "InvalidArgument");
+        }
+        const file = await this.getFile(target, options);
+        if (!file) throw new FileRuntimeError("AQ-FILE-0003", `File ${String(target)} not found`, "storage_object_not_found");
+        const slash = file.path.lastIndexOf("/");
+        const folder = slash <= 0 ? "" : file.path.slice(0, slash);
+        return this.move(file.id, `${folder}/${newName}`, options);
+    }
+
+    /**
+     * Copy a file by streaming its content through the client (download then upload). The copy gets a new id and keeps
+     * the content type. `destinationPath` follows the rules of {@link FileClient.move}; `onConflict` defaults to `"fail"`
+     * like `move`, as the destination is given explicitly.
+     */
+    async copy(target: FileTarget, destinationPath: string, options: FileConflictOptions = {}): Promise<FileInfo> {
+        const source = await this.getFile(target, options);
+        if (!source) throw new FileRuntimeError("AQ-FILE-0003", `File ${String(target)} not found`, "storage_object_not_found");
+        let folderPath = "";
+        let fileName = source.fileName;
+        if (destinationPath === "" || destinationPath.endsWith("/")) {
+            folderPath = destinationPath;
+        } else {
+            const destination = await this.stat(destinationPath, options);
+            if (destination?.kind === "folder") {
+                folderPath = destination.folder.path;
+            } else {
+                const slash = destinationPath.lastIndexOf("/");
+                folderPath = slash <= 0 ? "" : destinationPath.slice(0, slash);
+                fileName = lastSegment(destinationPath);
+            }
+        }
+        const {content} = await this.downloadStream(source.id, options);
+        return this.upload({
+            ...options,
+            fileName,
+            contentType: source.contentType,
+            content,
+            folderPath,
+            onConflict: options.onConflict ?? "fail",
+        });
+    }
+
+    /** Delete a file by id or path. Resolves with the deleted file's metadata. */
+    async delete(target: FileTarget, options: FileCallOptions = {}): Promise<FileInfo> {
+        const scope = this._resolveScope(options);
+        const {client, authorization} = this._connect();
+        const {response} = await client.deleteFile(
+            FileDeleteRequest.create({
+                projectId: scope.projectId,
+                executionIdentifier: scope.executionIdentifier,
+                target: isId(target)
+                    ? {oneofKind: "fileId", fileId: BigInt(target)}
+                    : {oneofKind: "path", path: target},
+            }),
+            {meta: {authorization}},
+        );
+        if (response.data.oneofKind === "failure") throw failure(response.data.failure);
+        if (response.data.oneofKind !== "file") throw new Error("Received file delete response with no result");
+        return response.data.file;
+    }
+
+    /** Move and/or rename a folder with everything inside it. Same destination rules as {@link FileClient.move}. */
+    async moveFolder(path: string, destinationPath: string, options: FileCallOptions = {}): Promise<FolderInfo> {
+        const scope = this._resolveScope(options);
+        const {client, authorization} = this._connect();
+        const {response} = await client.moveFolder(
+            FolderMoveRequest.create({projectId: scope.projectId, executionIdentifier: scope.executionIdentifier, path, destinationPath}),
+            {meta: {authorization}},
+        );
+        if (response.data.oneofKind === "failure") throw failure(response.data.failure);
+        if (response.data.oneofKind !== "folder") throw new Error("Received folder move response with no result");
+        return response.data.folder;
+    }
+
+    /** Delete a folder. Without `recursive` only an empty folder is deleted (`storage_folder_not_empty` otherwise). */
+    async deleteFolder(path: string, options: FolderDeleteOptions = {}): Promise<FolderDeleteResult> {
+        const scope = this._resolveScope(options);
+        const {client, authorization} = this._connect();
+        const {response} = await client.deleteFolder(
+            FolderDeleteRequest.create({
+                projectId: scope.projectId,
+                executionIdentifier: scope.executionIdentifier,
+                path,
+                recursive: options.recursive ?? false,
+            }),
+            {meta: {authorization}},
+        );
+        if (response.data.oneofKind === "failure") throw failure(response.data.failure);
+        if (response.data.oneofKind !== "result") throw new Error("Received folder delete response with no result");
+        const {result} = response.data;
+        return {deletedFiles: Number(result.deletedFiles), deletedFolders: Number(result.deletedFolders)};
     }
 }

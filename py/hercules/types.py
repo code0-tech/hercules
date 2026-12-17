@@ -119,7 +119,9 @@ class ConfigurationDefinition:
 class RuntimeError(Exception):
     """Raised (or reported) when a runtime function fails with a known code."""
 
-    def __init__(self, code: str, description: Optional[str] = None) -> None:
+    def __init__(
+        self, code: str, description: Optional[str] = None, category: Optional[str] = None
+    ) -> None:
         message = f"Runtime error with code {code} occurred." + (
             f" Description: {description}" if description else ""
         )
@@ -127,3 +129,5 @@ class RuntimeError(Exception):
         self.name = "RuntimeErrorException"
         self.code = code
         self.description = description
+        #: Machine-readable sub-code, e.g. ``storage_name_taken`` for a rejected file call.
+        self.category = category
