@@ -255,7 +255,9 @@ struct UploadResponseBody {
 }
 
 // Rails returns ISO 8601, older transfer endpoints returned epoch milliseconds.
-fn upload_expiry<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<Option<i64>, D::Error> {
+fn upload_expiry<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<i64>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Expiry {
