@@ -32,6 +32,14 @@ from hercules.internal.pydantic_codegen import ts_to_pydantic
 REPO = "code0-tech/code0-definition"
 OUTPUT_DIR = Path(__file__).resolve().parent.parent / "hercules" / "definitions"
 
+# TEMPORARY: the released definitions still describe FILE as the old inline base64 value,
+# Taurus changes it to a storage reference. Keep in sync with TYPE_OVERRIDES in
+# ts/scripts/build-definitions.ts and remove both once a definitions release has this shape.
+TYPE_OVERRIDES = {
+    "FILE": "{ id: NUMBER; fileName: string; contentType: M; size: NUMBER; "
+    "checksum: string; expiresAt?: NUMBER }",
+}
+
 
 # ── Naming helpers ─────────────────────────────────────────────────────────────
 
@@ -77,12 +85,14 @@ def module_dotted(rel_module: str, file_name: str) -> str:
 # ── Definition records ─────────────────────────────────────────────────────────
 
 class DataTypeDef:
-    def __init__(self, identifier, type_str, generic_keys, rel_module, file_name):
+    def __init__(self, identifier, type_str, generic_keys, rel_module, file_name, type_arguments):
         self.identifier = identifier
         self.type_str = type_str
         self.generic_keys = generic_keys
         self.rel_module = rel_module
         self.file_name = file_name
+        # "M extends TEXT" -> "TEXT": what the type is referenced with (FILE<TEXT>)
+        self.type_arguments = type_arguments
 
 
 # ── Translation / decorator rendering ──────────────────────────────────────────
@@ -252,12 +262,13 @@ def generate_data_type(dt: "DataTypeDef", ref_map, generic_key_set) -> str:
             f"class {class_name}(RootModel[Any]):\n    pass"
         )
 
+    arguments = f", {json.dumps(dt.type_arguments)}" if dt.type_arguments else ""
     lines = [
         model_code,
         "",
         "",
         "from hercules.internal.schema import register_schema",
-        f"register_schema({class_name}, {json.dumps(dt.identifier)})",
+        f"register_schema({class_name}, {json.dumps(dt.identifier)}{arguments})",
         "",
     ]
     return "\n".join(lines)
@@ -333,8 +344,15 @@ def main():
             continue
         keys = [k.split("extends")[0].strip() for k in (data.get("genericKeys") or [])]
         generic_key_set.update(keys)
+        type_arguments = [
+            (k.split(" extends ")[1].strip() if " extends " in k else "unknown")
+            for k in (data.get("genericKeys") or [])
+        ]
+        type_str = TYPE_OVERRIDES.get(data["identifier"], data["type"])
         data_type_defs.append(
-            DataTypeDef(data["identifier"], data["type"], set(keys), rel_module, file_name)
+            DataTypeDef(
+                data["identifier"], type_str, set(keys), rel_module, file_name, type_arguments
+            )
         )
     ref_map = {d.identifier: d for d in data_type_defs}
 

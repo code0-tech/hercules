@@ -13,7 +13,7 @@ it into an inline TypeScript type expression.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Type
+from typing import Any, Dict, List, Optional, Sequence, Type
 
 from pydantic import BaseModel
 
@@ -25,18 +25,39 @@ SchemaModel = Type[BaseModel]
 # Maps a registered Pydantic model class -> its data-type identifier.
 _registry: Dict[SchemaModel, str] = {}
 
+# Maps a registered generic model class -> the type arguments written wherever the
+# data type is referenced, e.g. ``("TEXT",)`` for ``FILE<TEXT>``.
+_type_arguments: Dict[SchemaModel, Sequence[str]] = {}
 
-def register_schema(model: SchemaModel, identifier: str) -> None:
+
+def register_schema(
+    model: SchemaModel, identifier: str, type_arguments: Sequence[str] = ()
+) -> None:
+    """Register a model as a named data type, so other type strings reference it.
+
+    A generic data type must pass its type arguments (e.g. ``FILE`` with ``["TEXT"]``):
+    flow validation rejects a generic type referenced without them.
+    """
     _registry[model] = identifier
+    _type_arguments[model] = tuple(type_arguments)
 
 
 def get_registered_identifier(model: SchemaModel) -> Optional[str]:
     return _registry.get(model)
 
 
+def _reference(model: SchemaModel) -> Optional[str]:
+    """How other types reference a registered model, e.g. ``FILE<TEXT>``."""
+    identifier = _registry.get(model)
+    arguments = _type_arguments.get(model)
+    if identifier is None or not arguments:
+        return identifier
+    return f"{identifier}<{', '.join(arguments)}>"
+
+
 def _registered_names() -> Dict[str, str]:
-    """Map each registered model's JSON-schema definition name to its identifier."""
-    return {model.__name__: identifier for model, identifier in _registry.items()}
+    """Map each registered model's JSON-schema definition name to its reference."""
+    return {model.__name__: _reference(model) for model in _registry}
 
 
 # JSON-schema annotation keywords that describe rather than shape a type. They
@@ -61,6 +82,7 @@ def _resolve(
     names: Dict[str, str],
     self_name: str,
     self_identifier: Optional[str],
+    self_reference: Optional[str],
     stack: List[str],
 ) -> Any:
     """Recursively rewrite ``$ref`` nodes.
@@ -72,7 +94,7 @@ def _resolve(
     """
     if isinstance(node, list):
         return [
-            _resolve(item, defs, names, self_name, self_identifier, stack)
+            _resolve(item, defs, names, self_name, self_identifier, self_reference, stack)
             for item in node
         ]
     if not isinstance(node, dict):
@@ -84,7 +106,7 @@ def _resolve(
         if ref_name in names:
             return {"tsType": names[ref_name]}
         if ref_name == self_name and self_identifier is not None:
-            return {"tsType": self_identifier}
+            return {"tsType": self_reference}
         if ref_name in stack:
             subject = (
                 f'data type "{self_identifier}"' if self_identifier else "the schema"
@@ -97,7 +119,8 @@ def _resolve(
             )
         target = defs.get(ref_name, {})
         return _resolve(
-            target, defs, names, self_name, self_identifier, stack + [ref_name]
+            target, defs, names, self_name, self_identifier, self_reference,
+            stack + [ref_name],
         )
 
     result: Dict[str, Any] = {}
@@ -105,7 +128,7 @@ def _resolve(
         if key in _ANNOTATION_KEYS:
             continue
         result[key] = _resolve(
-            value, defs, names, self_name, self_identifier, stack
+            value, defs, names, self_name, self_identifier, self_reference, stack
         )
     return result
 
@@ -126,7 +149,9 @@ def pydantic_to_type_string(model: SchemaModel) -> str:
         self_name = schema.get("title") or model.__name__
         body = schema
 
-    resolved = _resolve(body, defs, names, self_name, self_identifier, [self_name])
+    resolved = _resolve(
+        body, defs, names, self_name, self_identifier, _reference(model), [self_name]
+    )
     _strip_annotations(resolved)
 
     name = self_identifier or model.__name__

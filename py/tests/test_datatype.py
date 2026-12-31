@@ -119,3 +119,35 @@ def test_type_string_override_is_used_verbatim():
         pass
 
     assert data_type_map(Overridden).type == "{ a: number; b: EMAIL; }"
+
+
+def test_references_a_generic_data_type_with_its_type_arguments():
+    from hercules.definitions.taurus_file.data_types.file import File
+
+    class Report(BaseModel):
+        attachment: File
+
+    @Identifier("ReportPayload")
+    @Schema(Report)
+    class ReportPayload:
+        pass
+
+    # Flow validation rejects a bare FILE.
+    assert data_type_map(ReportPayload).type == "{ attachment: FILE<TEXT>; }"
+
+
+def test_file_definition_is_a_storage_reference():
+    from hercules.definitions.taurus_file.data_types.file import File
+
+    stored = {
+        "id": 7,
+        "fileName": "report.pdf",
+        "contentType": "application/pdf",
+        "size": 3,
+        "checksum": "abc",
+    }
+    assert File.model_validate(stored).model_dump(exclude_unset=True) == stored
+    with pytest.raises(ValueError):
+        File.model_validate(
+            {"fileName": "a", "contentType": "b", "valueType": "base64", "value": "YQ=="}
+        )
